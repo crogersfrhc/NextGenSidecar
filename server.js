@@ -21,7 +21,6 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEMO_PATIENT_ID, DEMO_ENCOUNTER_ID } from './lib/mock-patient.js';
 import {
-  normalizeAthenaClaims,
   normalizeBenefits,
   normalizeAthenaPatient,
 } from './lib/athena-claims.js';
@@ -36,6 +35,13 @@ import {
   mapOrionCoverage,
 } from './lib/orion-coverage.js';
 import { createHasuraTokenProvider } from './lib/hasura-token.js';
+import { buildC31Scenario, C31_SCENARIO_CATALOG } from './lib/c31-demographics-mock.js';
+import { buildEligibilityMock } from './lib/eligibility-checks-mock.js';
+import { buildDiscoveryMock, discoveryScenarioPatient } from './lib/insurance-discovery-mock.js';
+import { buildDemographicsCheckMock } from './lib/demographics-checks-mock.js';
+import { runLiveDemographicsCheck } from './lib/demographics-check-live.js';
+import { runLiveEligibilityCheck } from './lib/eligibility-check-live.js';
+import { memberIdChangeKind } from './lib/member-id-rule.js';
 import { resolveMedicaidRenewal, SAMPLE_PATIENTS as MEDICAID_SAMPLE_PATIENTS } from './lib/medicaid-renewal.js';
 import { runLiveAction, validateAction } from './lib/medicaid-renewal-actions.js';
 import { resolveFinancialClearance, runFinancialClearance } from './lib/financial-clearance.js';
@@ -319,82 +325,6 @@ function resolveRedirectUri(req) {
   const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
   const host = req.headers['x-forwarded-host'] || req.get('host');
   return `${proto}://${host}/callback`;
-}
-
-// Build an honest, user-facing message from an athenahealth error response,
-// falling back to a generic message when athena supplies nothing useful.
-function athenaErrorMessage(result, fallback) {
-  const b = result && result.body;
-  if (b && typeof b === 'object') {
-    if (typeof b.detailedmessage === 'string' && b.detailedmessage) return b.detailedmessage;
-    if (typeof b.message === 'string' && b.message) return b.message;
-    if (typeof b.error === 'string' && b.error && b.error !== 'athena_unreachable') return b.error;
-  }
-  return fallback;
-}
-
-// Pick the patient's primary insurance package from an athenahealth insurances
-// payload (array or { insurances: [...] }). Returns { insuranceid, raw } or null.
-function pickPrimaryInsurance(payload) {
-  const list = Array.isArray(payload)
-    ? payload
-    : payload && Array.isArray(payload.insurances)
-      ? payload.insurances
-      : [];
-  if (!list.length) return null;
-  const primary =
-    list.find(
-      (i) =>
-        i &&
-        (/primary/i.test(String(i.insurancetype || '')) ||
-          i.sequencenumber === 1 ||
-          String(i.sequencenumber) === '1'),
-    ) || list[0];
-  return {
-    insuranceid: primary.insuranceid || primary.insurancepackageid || primary.insuranceidnumber || null,
-    raw: primary,
-  };
-}
-
-// Interpret an athenahealth eligibility response as active/eligible or not.
-// 32-a: DENY-FIRST predicate. The previous substring regex /active|eligible/
-// matched "Inactive" and "Ineligible" — an inactive patient passed the claim
-// submission gate (the .agents memo flagged this). Order matters:
-//   1. any negative indicator DENIES first (covers athena's real vocabulary —
-//      "Inactive", "Not Eligible"/"Ineligible", "Terminated", "Not Found",
-//      "Expired", plus unverified/pending-style statuses via default-deny);
-//   2. then ALLOW only word-bounded "active"/"eligible" (covers athena's
-//      "Active", "Active Coverage", "Eligible");
-//   3. anything else (empty, unknown, "Eligibility Unverified", …) DENIES.
-export function isEligibilityActive(body) {
-  if (!body || typeof body !== 'object') return false;
-  const record = Array.isArray(body) ? body[0] || {} : body;
-  const status = String(
-    record.eligibilitystatus ||
-      record.status ||
-      (record.lasteligibilitycheck && record.lasteligibilitycheck.eligibilitystatus) ||
-      '',
-  ).toLowerCase();
-  if (/\binactive\b|\bineligible\b|not\s+eligible|\bterminated\b|not\s+found|\bexpired\b/.test(status)) {
-    return false;
-  }
-  return /\bactive\b|\beligible\b/.test(status);
-}
-
-// UI claim-data field key -> athenahealth claim form field. Only these fields
-// are forwarded to athenahealth on an update; anything else is ignored.
-const CLAIM_UPDATE_FIELD_MAP = {
-  diagnosis: 'icd10codes',
-  totalCharge: 'chargeamount',
-};
-function buildClaimUpdateForm(updates) {
-  const form = {};
-  if (!updates || typeof updates !== 'object') return form;
-  for (const [key, athenaField] of Object.entries(CLAIM_UPDATE_FIELD_MAP)) {
-    const value = updates[key];
-    if (value != null && String(value).trim() !== '') form[athenaField] = String(value).trim();
-  }
-  return form;
 }
 
 // --- 30E: token refresh -------------------------------------------------------
@@ -692,8 +622,9 @@ const MOCK_PATIENT = {
   _mock: true,
   id: 'P-100242',
   mrn: 'MRN-100242',
-  nextgen: { enterprise: '00123', practice: '001', encounterId: 'E-558843' },
   status: 'Active',
+  // NextGen launch context (synthetic): enterprise and practice names for the header.
+  nextgen: { enterpriseName: 'Lone Star Health Partners', practiceName: 'Austin Family Medicine', encounterId: 'E-558843' },
   name: { first: 'Olivia', middle: 'Marie', last: 'Torres', full: 'Olivia Torres', preferred: 'Liv' },
   initials: 'OT',
   dateOfBirth: '1987-03-14',
@@ -706,14 +637,32 @@ const MOCK_PATIENT = {
   race: 'White',
   ethnicity: 'Hispanic or Latino',
   ssnLast4: '4821',
+  // C-31 (M2 Demographics, 2026-11-13): the FrontRunner column shows the FULL
+  // SSN (D-81, D-148); athena's column shows the last 4 only. Synthetic — the
+  // 900 area number is never issued.
+  ssn: '900-12-4821',
+  // C-31 / 2h: race, ethnicity and veteran status come from the UDS profile,
+  // in UDS category names. clientHasUds = this client reports UDS.
+  clientHasUds: true,
+  uds: { race: ['White'], ethnicity: 'Hispanic or Latino/a', veteranStatus: 'Not a veteran' },
+  // C-31 / 2f: guarantor. Olivia is her own guarantor.
+  guarantor: { self: true },
+  // C-31 / 2i: per-field "as of" dates (null = not held; Q-45 open).
+  fieldDates: null,
   // Employer ADDED 2026-08-19 (Craig's demographics field-set review):
   // discovery-service consumes employer name+address for employment-based
   // coverage matching. Display-only — athena's patient PUT takes employer by
-  // employerid, so there is deliberately no write lane for it.
-  employer: { name: 'Bluebonnet Federal Credit Union' },
+  // employerid, so there is deliberately no write lane for it. C-31 adds the
+  // employer phone and address as read-only rows.
+  employer: {
+    name: 'Bluebonnet Federal Credit Union',
+    phone: '(512) 555-0400',
+    address: { line1: '6201 E Oltorf St', line2: null, city: 'Austin', state: 'TX', postalCode: '78741', country: 'USA' },
+  },
   contact: {
     mobilePhone: '(512) 555-0142',
     homePhone: '(512) 555-0199',
+    workPhone: '(512) 555-0401',
     email: 'olivia.torres@example.com',
     preferredMethod: 'Mobile phone',
     preferredContactTime: 'Afternoons',
@@ -749,6 +698,16 @@ const MOCK_PATIENT = {
       payer: 'Blue Cross Blue Shield of Texas',
       planName: 'BlueChoice PPO',
       insuranceType: 'PPO',
+      // 2026-11-14 (handoff mock data): athena's insurance ID (D-218 matches
+      // appointments by it) and package ID (a member-ID replace keeps the
+      // carrier, so the request carries it — C-06) — synthetic test values.
+      insuranceId: 'INS-5001',
+      packageId: 'PKG-2201',
+      // athena's current policy note (C-06) — read-only in the sidecar.
+      policyNote: 'Test note: card front and back on file. Verified by phone 2026-10-02.',
+      // athena's own last eligibility check for this policy (2026-12-04,
+      // item 11 — SIMULATED stand-in; live reads last_verified_date).
+      athenaLastChecked: '2026-09-02',
       memberId: 'XJT884512903',
       groupNumber: 'GRP-44821',
       relationship: 'Self',
@@ -764,13 +723,23 @@ const MOCK_PATIENT = {
         dateOfBirth: '1987-03-14',
         sex: 'Female',
         address: { line1: '4820 Bluebonnet Lane', line2: 'Apt 3B', city: 'Austin', state: 'TX', postalCode: '78745' },
-        ssnLast4: '4821',
+        // Policyholder SSN REMOVED 2026-11-14 (C-04: the sidecar never reads
+        // or shows it, not even masked).
       },
     },
     secondary: {
       payer: 'Aetna',
       planName: 'Aetna Choice POS II',
       insuranceType: 'POS',
+      insuranceId: 'INS-5002',
+      packageId: 'PKG-3307',
+      // No policy note in athena (the "No notes in athena" state).
+      policyNote: null,
+      athenaLastChecked: '2026-08-14',
+      // IDs FrontRunner has already matched to THIS policy (PM-7 D-333, Craig
+      // 2026-12-04, amends D-213): a change between them is an update,
+      // whatever the 5-character rule says. Synthetic test IDs.
+      matchedMemberIds: ['W2049913', 'AET-W2049913'],
       memberId: 'W2049913',
       groupNumber: 'GRP-10092',
       relationship: 'Spouse',
@@ -785,14 +754,17 @@ const MOCK_PATIENT = {
         dateOfBirth: '1985-09-02',
         sex: 'Male',
         address: { line1: '4820 Bluebonnet Lane', line2: 'Apt 3B', city: 'Austin', state: 'TX', postalCode: '78745' },
-        ssnLast4: '7734',
       },
     },
-    // NextGen: N-level coverage (ranked by defaultCob). Third plan shown as Tertiary.
+    // NextGen: coverage to tertiary, in billing order (SC-DAT-02). Synthetic.
     tertiary: {
       payer: 'Texas Medicaid',
       planName: 'STAR Medicaid',
       insuranceType: 'Medicaid',
+      insuranceId: 'INS-5003',
+      packageId: 'PKG-4410',
+      policyNote: null,
+      athenaLastChecked: '2026-07-30',
       memberId: '512903377',
       groupNumber: '',
       relationship: 'Self',
@@ -804,10 +776,36 @@ const MOCK_PATIENT = {
         dateOfBirth: '1987-03-14',
         sex: 'Female',
         address: { line1: '4820 Bluebonnet Lane', line2: 'Apt 3B', city: 'Austin', state: 'TX', postalCode: '78745' },
-        ssnLast4: '4821',
       },
     },
   },
+  // Case policies (C-04, 2026-11-14): athena-side, read-only in the sidecar.
+  // SIMULATED read values (the live FR-152 projection carries none yet —
+  // C-04 owes casepolicytypename + insuranceclaimnumber). Auto and workers'
+  // comp are identified by claim number, every other type by member ID.
+  // Synthetic: test carriers, test numbers.
+  casePolicies: [
+    {
+      insuranceId: 'INS-1003',
+      casePolicyTypeName: 'Auto',
+      carrier: 'Plan C Auto Mutual (test)',
+      claimNumber: 'CLM-TEST-55120',
+      memberId: null,
+      effectiveDate: '2026-04-11',
+      terminationDate: null,
+      policyNote: 'Test note: accident date 2026-04-10; adjuster contact on file.',
+    },
+    {
+      insuranceId: 'INS-1004',
+      casePolicyTypeName: 'Legal',
+      carrier: 'Plan D Legal Services (test)',
+      claimNumber: null,
+      memberId: 'LGL-TEST-0420',
+      effectiveDate: '2026-05-01',
+      terminationDate: '2026-12-31',
+      policyNote: null,
+    },
+  ],
   // MRF-SIDECAR (D-113): a prior plan that has EXPIRED. The MRF Rate Search
   // filter (app.js mrfFilterToPatientPlans) must never count it, even though
   // the mock has rates for it. Kept OUTSIDE `insurance` on purpose: the Member
@@ -882,22 +880,47 @@ const MOCK_SELF_PAY_PATIENT = {
   genderIdentity: 'Male',
   pronouns: 'he/him',
   ssnLast4: '6604',
-  employer: { name: 'Riverside Coffee Roasters' },
+  ssn: '900-31-6604',
+  employer: { name: 'Riverside Coffee Roasters', phone: null, address: null },
   contact: {
     ...MOCK_PATIENT.contact,
     mobilePhone: '(512) 555-0318',
     homePhone: '(512) 555-0319',
+    workPhone: null,
     email: 'jordan.avery@example.com',
   },
   emergencyContact: { name: 'Casey Avery', relationship: 'Sibling', phone: '(512) 555-0320' },
   insurance: {},
   insuranceHistory: [],
+  casePolicies: [],
 };
+
+// C-31 Demographics scenarios (M2, 2026-11-13; screen rebuilt 2026-12-05):
+// one SYNTHETIC patient per record state / SSN / guarantor / race / health /
+// as-of / posting case, launched with ?patientId=c31-… — the full id list is
+// at the top of lib/c31-demographics-mock.js. What the screen does with them:
+// docs/HANDOFF-M2-demographics-rebuild-2026-12-04.md (where and how) and
+// docs/M2-demographics-ui-requirements-2026-12-04.md (rows, states, copy).
+// Each is derived from MOCK_PATIENT like the self-pay variant; its athena
+// values and record state ride the envelope's separate `c31` block.
 
 // Mock profiles by requested athena patient id; anything else gets Olivia
 // Torres, exactly as before.
 function mockPatientFor(patientId) {
-  return patientId === MOCK_SELF_PAY_PATIENT_ID ? MOCK_SELF_PAY_PATIENT : MOCK_PATIENT;
+  const c31 = buildC31Scenario(patientId, MOCK_PATIENT);
+  if (c31) return c31.patient;
+  if (patientId === MOCK_SELF_PAY_PATIENT_ID) return MOCK_SELF_PAY_PATIENT;
+  // Insurance Discovery step 1: disc-no-active has no active FrontRunner
+  // policy (both ended before today); every other id is unchanged.
+  return discoveryScenarioPatient(patientId, MOCK_PATIENT);
+}
+
+// The default (Olivia Torres) mock profile, for the Medicaid renewal default
+// sample. disc-no-active is that profile with its policies ended (Insurance
+// Discovery, Craig 2026-12-06, U3), so it gets the sample too; every other
+// scenario keeps today's behaviour.
+function isOliviaBasedProfile(patientId) {
+  return mockPatientFor(patientId) === MOCK_PATIENT || patientId === 'disc-no-active';
 }
 
 // --- Application factory ------------------------------------------------------
@@ -923,7 +946,7 @@ export function createAthenaEmbedApp(overrides = {}) {
   // key set (no live tokens, no network). Default verifies against the PINNED
   // issuer + JWKS constants.
   const idTokenVerifier = overrides.idTokenVerifier || createIdTokenVerifier();
-  const lookupMrfRates = overrides.lookupMrfRates || (async () => ({ ok: false, error: { code: 'not_in_scope', message: 'Rate Search is not in the NextGen v1 prototype.' } }));
+  const lookupMrfRates = overrides.lookupMrfRates || (async () => ({ ok: false, error: { code: 'not_in_scope', message: 'Rate Search is v2 for NextGen.' } }));
 
   // Orion demographics lane (2026-08-04): live mode is on when EITHER a
   // static HASURA_ID_TOKEN or the self-refresh credential set is configured
@@ -949,6 +972,41 @@ export function createAthenaEmbedApp(overrides = {}) {
     hasuraOrigin: process.env.HASURA_ORIGIN || 'https://test.frontrunnerhc.ai',
     patientId: process.env.ORION_PATIENT_ID || '27075',
   };
+  // Demographic verification (handoff 2026-12-06, step 3; Craig 2026-12-06:
+  // copy V2). DEMOGRAPHICS_CHECK_DEMO=1 is the SALES DEMO: the mock outcomes
+  // of lib/demographics-checks-mock.js, labelled mock, no vendor called and
+  // nothing stored (V2's demo mode). OFF by default ("never ship sample data
+  // on"): the button runs the LIVE check (lib/demographics-check-live.js) for
+  // the pinned athena patient (ORION_PATIENT_ID — the same server-side pin as
+  // the Orion lanes) in the FRHC tenant DEMOGRAPHICS_CHECK_CLIENT_ID (V2 takes
+  // it from the launch context; the prototype has none). Either unset, or no
+  // Hasura token = an honest "not connected"; nothing is sent.
+  // PROTOTYPE-ONLY SCAFFOLDING (Craig 2026-12-06, gap 4): both pins are test
+  // setup and must NOT be moved to V2. V2 takes the patient from the launch
+  // and the client from Orion (launchContext.clientId), never from settings.
+  const demographicsCheckEnv = overrides.demographicsCheckEnv || {
+    demo: process.env.DEMOGRAPHICS_CHECK_DEMO === '1',
+    hasuraOrigin: process.env.HASURA_ORIGIN || 'https://test.frontrunnerhc.ai',
+    clientId: process.env.DEMOGRAPHICS_CHECK_CLIENT_ID || '',
+    athenaPatientId: process.env.ORION_PATIENT_ID || '27075',
+  };
+  const demographicsCheckFetch = overrides.demographicsCheckFetch || fetch;
+  // Eligibility, LIVE (Craig 2026-12-07, eligibility contract gap 1: "Build a
+  // live lane, copy V2"). The same posture as demographics: with
+  // ELIGIBILITY_CHECK_DEMO=1 the sales demo serves the mock
+  // (lib/eligibility-checks-mock.js — V2's demo mode); otherwise Check
+  // Eligibility runs the live check (lib/eligibility-check-live.js) for the
+  // demographics lane's pinned patient and client.
+  // PROTOTYPE-ONLY SCAFFOLDING (gap 4, Craig 2026-12-06): the pins are test
+  // setup and must NOT be moved to V2, which takes the patient from the
+  // launch and the client from Orion (launchContext.clientId).
+  const eligibilityCheckEnv = overrides.eligibilityCheckEnv || {
+    demo: process.env.ELIGIBILITY_CHECK_DEMO === '1',
+    hasuraOrigin: demographicsCheckEnv.hasuraOrigin,
+    clientId: demographicsCheckEnv.clientId,
+    athenaPatientId: demographicsCheckEnv.athenaPatientId,
+  };
+  const eligibilityCheckFetch = overrides.eligibilityCheckFetch || fetch;
   const hasuraTokenProvider =
     overrides.hasuraTokenProvider ||
     createHasuraTokenProvider({
@@ -974,7 +1032,7 @@ export function createAthenaEmbedApp(overrides = {}) {
   // sample, labelled "Sample data — not a real patient." With it off the tab
   // shows the pinned live patient or its honest empty state, and
   // ?medicaidSample is ignored.
-  const medicaidRenewalSamplesOn = process.env.MEDICAID_RENEWAL_SAMPLE_DATA !== '0' // NextGen prototype: sample data on by default;
+  const medicaidRenewalSamplesOn = process.env.MEDICAID_RENEWAL_SAMPLE_DATA !== '0' /* NextGen prototype: samples on */;
   const medicaidRenewalEnv = overrides.medicaidRenewalEnv || {
     hasuraOrigin: process.env.HASURA_ORIGIN || 'https://test.frontrunnerhc.ai',
     clientId: process.env.MEDICAID_RENEWAL_CLIENT_ID || '',
@@ -1073,47 +1131,6 @@ export function createAthenaEmbedApp(overrides = {}) {
       return null;
     }
     return resolved;
-  }
-
-  // The patient id parsed from the launch context is authoritative for every
-  // patient-scoped call; the client never supplies it, so a user cannot pull
-  // another patient's claims through this proxy.
-  function requireSessionPatientId(session, res) {
-    if (!session.patientId) {
-      res.status(409).json({
-        error: 'missing_patient_id',
-        message: 'No patientId was parsed from the launch context; cannot resolve claims.',
-      });
-      return null;
-    }
-    return session.patientId;
-  }
-
-  // Confirm a client-supplied claimId actually belongs to the launched patient
-  // before any mutating action (submit/update). athena scopes claims by token,
-  // but the claimId arrives from the browser, so we re-derive the launched
-  // patient's own claim list and require the id to be in it. This closes the
-  // object-level-authorization (IDOR) gap: a caller cannot submit or edit another
-  // patient's claim by guessing its id. Returns:
-  //   { ok:true, found:boolean } on a successful lookup, or
-  //   { ok:false, status, message } when athena could not be consulted.
-  async function verifyClaimOwnership(athenaRequest, claimId, patientId) {
-    const result = await athenaRequest('GET', '/claims', {
-      query: { patientid: patientId, showentirefamily: 'false' },
-    });
-    if (!result.ok) {
-      return {
-        ok: false,
-        status: result.status,
-        message: athenaErrorMessage(result, 'Could not verify the claim against the patient record.'),
-        // 30E: keep the raw result so callers can pass a session-expired
-        // failure through untouched instead of relabeling it.
-        result,
-      };
-    }
-    const claims = normalizeAthenaClaims(result.body);
-    const found = claims.some((c) => c.id === String(claimId));
-    return { ok: true, found };
   }
 
   const app = express();
@@ -1741,161 +1758,6 @@ export function createAthenaEmbedApp(overrides = {}) {
     res.json({ dataSource: 'mock', planType, rates });
   });
 
-  // --- Claim Verification: submit a claim to athenahealth --------------------
-  // Runs a real eligibility check on the patient's primary insurance, then (only
-  // when athena confirms active eligibility) submits the claim. Every failure
-  // stage surfaces athena's own reason rather than a generic success.
-  app.post('/api/claims/:claimId/submit', async (req, res) => {
-    // 30B: resolve THIS caller's session from the explicit X-Session-Id
-    // handle — never a shared/latest session.
-    const resolvedSubmit = requireSession(req, res);
-    if (!resolvedSubmit) return;
-    const session = resolvedSubmit.session;
-    const athenaRequest = athenaRequestFor(session);
-    if (!session.accessToken) {
-      return res.status(401).json({
-        error: 'not_authenticated',
-        message: 'Submitting a claim requires an active athenahealth session.',
-      });
-    }
-    const patientId = requireSessionPatientId(session, res);
-    if (!patientId) return;
-    const claimId = req.params.claimId;
-
-    // Step 0 — ownership. Reject any claimId that is not among the launched
-    // patient's own claims before touching eligibility or submission.
-    const ownership = await verifyClaimOwnership(athenaRequest, claimId, patientId);
-    if (!ownership.ok) {
-      // 30E: a dead session must surface as session_unknown (the relaunch
-      // trigger), never relabeled as a stage error.
-      if (isSessionExpiredResult(ownership.result)) {
-        return res.status(401).json(ownership.result.body);
-      }
-      return res.status(ownership.status).json({
-        error: 'claim_verification_failed',
-        stage: 'ownership',
-        message: ownership.message,
-      });
-    }
-    if (!ownership.found) {
-      return res.status(404).json({
-        error: 'claim_not_found',
-        stage: 'ownership',
-        message: 'This claim was not found among the launched patient\u2019s claims, so it cannot be submitted.',
-      });
-    }
-
-    // Step 1 — eligibility. athena requires active, verified eligibility before a
-    // claim can be submitted.
-    const insResult = await athenaRequest('GET', `/patients/${encodeURIComponent(patientId)}/insurances`, {
-      query: { showcancelled: 'false' },
-    });
-    if (!insResult.ok) {
-      if (isSessionExpiredResult(insResult)) return res.status(401).json(insResult.body);
-      return res.status(insResult.status).json({
-        error: 'eligibility_unavailable',
-        stage: 'eligibility',
-        message: athenaErrorMessage(insResult, 'Could not verify insurance eligibility with athenahealth.'),
-      });
-    }
-    const primary = pickPrimaryInsurance(insResult.body);
-    if (!primary || !primary.insuranceid) {
-      return res.status(409).json({
-        error: 'no_insurance_on_file',
-        stage: 'eligibility',
-        message: 'No active insurance is on file for this patient, so the claim cannot be submitted.',
-      });
-    }
-    const eligResult = await athenaRequest(
-      'POST',
-      `/patients/${encodeURIComponent(patientId)}/insurances/${encodeURIComponent(primary.insuranceid)}/eligibility`,
-      { form: {} },
-    );
-    if (!eligResult.ok || !isEligibilityActive(eligResult.body)) {
-      if (isSessionExpiredResult(eligResult)) return res.status(401).json(eligResult.body);
-      return res.status(eligResult.ok ? 409 : eligResult.status).json({
-        error: 'not_eligible',
-        stage: 'eligibility',
-        message: athenaErrorMessage(
-          eligResult,
-          'athenahealth could not confirm active eligibility, so the claim was not submitted.',
-        ),
-      });
-    }
-
-    // Step 2 — submit the claim back to athenahealth.
-    const submitResult = await athenaRequest('PUT', `/claims/${encodeURIComponent(claimId)}`, {
-      form: { actionrequest: 'submit' },
-    });
-    if (!submitResult.ok) {
-      if (isSessionExpiredResult(submitResult)) return res.status(401).json(submitResult.body);
-      return res.status(submitResult.status).json({
-        error: 'submission_failed',
-        stage: 'submission',
-        message: athenaErrorMessage(submitResult, 'athenahealth did not accept the claim submission.'),
-        athenaStatus: submitResult.status,
-      });
-    }
-    res.json({ dataSource: 'athenahealth', submitted: true, claimId, message: 'Claim submitted to athenahealth.' });
-  });
-
-  // --- Claim Verification: update claim data ---------------------------------
-  // Forwards a safe subset of edited claim fields to athenahealth's claim update
-  // API. Rejected updates surface athena's reason; nothing is silently dropped.
-  app.put('/api/claims/:claimId', async (req, res) => {
-    // 30B: resolve THIS caller's session from the explicit X-Session-Id
-    // handle — never a shared/latest session.
-    const resolvedUpdate = requireSession(req, res);
-    if (!resolvedUpdate) return;
-    const session = resolvedUpdate.session;
-    const athenaRequest = athenaRequestFor(session);
-    if (!session.accessToken) {
-      return res.status(401).json({
-        error: 'not_authenticated',
-        message: 'Updating a claim requires an active athenahealth session.',
-      });
-    }
-    const patientId = requireSessionPatientId(session, res);
-    if (!patientId) return;
-    const claimId = req.params.claimId;
-    const form = buildClaimUpdateForm(req.body && req.body.updates);
-    if (!Object.keys(form).length) {
-      return res.status(400).json({
-        error: 'no_updatable_fields',
-        message: 'No editable claim fields were provided to update.',
-      });
-    }
-
-    // Ownership — reject any claimId that is not among the launched patient's
-    // own claims before forwarding the update to athenahealth.
-    const ownership = await verifyClaimOwnership(athenaRequest, claimId, patientId);
-    if (!ownership.ok) {
-      if (isSessionExpiredResult(ownership.result)) {
-        return res.status(401).json(ownership.result.body);
-      }
-      return res.status(ownership.status).json({
-        error: 'claim_verification_failed',
-        message: ownership.message,
-      });
-    }
-    if (!ownership.found) {
-      return res.status(404).json({
-        error: 'claim_not_found',
-        message: 'This claim was not found among the launched patient\u2019s claims, so it cannot be updated.',
-      });
-    }
-
-    const result = await athenaRequest('PUT', `/claims/${encodeURIComponent(claimId)}`, { form });
-    if (!result.ok) {
-      if (isSessionExpiredResult(result)) return res.status(401).json(result.body);
-      return res.status(result.status).json({
-        error: 'claim_update_failed',
-        message: athenaErrorMessage(result, 'athenahealth did not accept the claim update.'),
-        athenaStatus: result.status,
-      });
-    }
-    res.json({ dataSource: 'athenahealth', updated: true, claimId });
-  });
 
   // --- Patient profile API ---------------------------------------------------
   // Column semantics of record (Craig, 2026-08-05): the patient PROFILE (and
@@ -1923,13 +1785,43 @@ export function createAthenaEmbedApp(overrides = {}) {
     // the mock profile's id as the request. The mock `patient.*` payload is
     // deliberately unchanged (an athena patient id is not an MRN; the "Mock
     // profile" pill + ID-first header keep identity honest client-side).
+    // C-31: a scenario id also carries its mock athena values, record state
+    // and posting outcome (`c31`, dataSource 'mock'); every other id gets
+    // c31: null and behaves exactly as before. The catalog feeds the
+    // prototype-only state switcher.
+    const c31Scenario = buildC31Scenario(req.params.patientId, MOCK_PATIENT);
     const baseEnvelope = {
       dataSource: 'mock',
       requestedPatientId: req.params.patientId,
       requestedEncounterId: encounterId || null,
       insuranceAvailable: true,
-      patient: mockPatientFor(req.params.patientId),
+      patient: c31Scenario ? c31Scenario.patient : mockPatientFor(req.params.patientId),
+      c31: c31Scenario ? c31Scenario.c31 : null,
+      c31Catalog: C31_SCENARIO_CATALOG,
+      // Eligibility checks on file and their stored responses (handoff
+      // 2026-12-04, step 1) — synthetic mock data; elig-… ids are scenarios
+      // (see lib/eligibility-checks-mock.js). Not read by the client yet.
+      // Checks run against the patient's PRIMARY policy (spec decision 3).
+      eligibility: null,
+      discovery: null,
+      // What the next Demographic Verification run returns (handoff
+      // 2026-12-06, step 3) — synthetic mock data; demo-… ids are scenarios
+      // (see lib/demographics-checks-mock.js).
+      demographicsCheck: null,
     };
+    baseEnvelope.eligibility = buildEligibilityMock(req.params.patientId, baseEnvelope.patient);
+    // Eligibility live lane (Craig 2026-12-07): 'live' — a run's outcome
+    // comes from the platform (POST /api/patient/:id/eligibility-check); the
+    // checks on file stay sample rows, labelled as such. 'demo' — the sales
+    // demo, every outcome from the mock.
+    baseEnvelope.eligibility.mode = eligibilityCheckEnv.demo ? 'demo' : 'live';
+    // Insurance Discovery (handoff 2026-12-04, step 1): what the next Run
+    // Discovery returns and the past runs on file — synthetic mock data;
+    // disc-… ids are scenarios (see lib/insurance-discovery-mock.js).
+    baseEnvelope.discovery = buildDiscoveryMock(req.params.patientId, baseEnvelope.patient);
+    baseEnvelope.demographicsCheck = demographicsCheckEnv.demo
+      ? { mode: 'demo', ...buildDemographicsCheckMock(req.params.patientId, baseEnvelope.patient) }
+      : { mode: 'live', dataSource: 'live' };
     res.setHeader('x-data-source', 'mock');
 
     if (!hasuraTokenProvider.enabled()) {
@@ -2015,7 +1907,7 @@ export function createAthenaEmbedApp(overrides = {}) {
   app.get('/api/medicaid-renewal/:patientId', async (req, res) => {
     // An explicit ?sample= wins; otherwise the (temporary) default sample,
     // for the Olivia Torres mock profile only.
-    const isOliviaProfile = mockPatientFor(req.params.patientId) === MOCK_PATIENT;
+    const isOliviaProfile = isOliviaBasedProfile(req.params.patientId);
     const sampleKey = typeof req.query.sample === 'string' && req.query.sample
       ? req.query.sample
       : (isOliviaProfile && medicaidRenewalEnv.defaultSample) || '';
@@ -2063,6 +1955,58 @@ export function createAthenaEmbedApp(overrides = {}) {
   // re-read. 409 when the lane is not configured; 502 when the run did not
   // happen; 200 with { ran: true, envelope } when it did (the envelope can
   // still be status 'error' if only the re-read failed).
+  // Demographic verification, LIVE (handoff 2026-12-06, step 3). Always 200
+  // with { outcome } — see runLiveDemographicsCheck. The patient is the
+  // server-side pin, never req.params (the Orion lanes' IDOR posture). In the
+  // sales demo nothing is sent: 409 demo_mode (the client never calls it
+  // then). Logs codes and request ids only — never a value or an error text.
+  app.post('/api/patient/:patientId/demographics-check', async (req, res) => {
+    if (demographicsCheckEnv.demo) return res.status(409).json({ error: 'demo_mode' });
+    let outcome;
+    try {
+      outcome = await runLiveDemographicsCheck({
+        env: demographicsCheckEnv,
+        tokenProvider: hasuraTokenProvider,
+        fetchImpl: demographicsCheckFetch,
+        // Run fresh check (gap 2, copy V2): bypass the platform's recall.
+        forceRecheck: !!(req.body && req.body.forceRecheck === true),
+      });
+    } catch {
+      outcome = { result: 'failed', failureCode: 'demographics_internal_error', supportReference: null };
+    }
+    if (outcome.result !== 'verified') {
+      console.warn(`[athena-embed] demographics-check ${outcome.result} code=${outcome.failureCode || outcome.reason || 'none'} ref=${outcome.supportReference || 'none'}`);
+    }
+    res.json({ outcome });
+  });
+
+  // Eligibility, LIVE (Craig 2026-12-07). Always 200 with { outcome } — see
+  // runLiveEligibilityCheck. The patient is the server-side pin, never
+  // req.params. The body carries the picker's date of service (a difference
+  // from V2's embed, which sends today — ruled) and forceRecheck (Run fresh
+  // check). The sales demo sends nothing: 409 demo_mode. Logs codes and
+  // request ids only.
+  app.post('/api/patient/:patientId/eligibility-check', async (req, res) => {
+    if (eligibilityCheckEnv.demo) return res.status(409).json({ error: 'demo_mode' });
+    const body = req.body || {};
+    let outcome;
+    try {
+      outcome = await runLiveEligibilityCheck({
+        env: eligibilityCheckEnv,
+        tokenProvider: hasuraTokenProvider,
+        fetchImpl: eligibilityCheckFetch,
+        dateOfService: typeof body.dateOfService === 'string' ? body.dateOfService : '',
+        forceRecheck: body.forceRecheck === true,
+      });
+    } catch {
+      outcome = { result: 'failed', failureCode: 'unlisted', supportReference: null };
+    }
+    if (outcome.result !== 'verified') {
+      console.warn(`[athena-embed] eligibility-check ${outcome.result} code=${outcome.failureCode || outcome.reason || 'none'} ref=${outcome.supportReference || 'none'}`);
+    }
+    res.json({ outcome });
+  });
+
   app.post('/api/financial-clearance/:patientId/run', async (req, res) => {
     const out = await runFinancialClearance({
       requestedPatientId: req.params.patientId,
@@ -2108,7 +2052,7 @@ export function createAthenaEmbedApp(overrides = {}) {
     const action = req.params.action;
     const payload = body.payload && typeof body.payload === 'object' ? body.payload : {};
     const explicit = typeof body.sample === 'string' && body.sample ? body.sample : '';
-    const isOliviaProfile = mockPatientFor(req.params.patientId) === MOCK_PATIENT;
+    const isOliviaProfile = isOliviaBasedProfile(req.params.patientId);
     const sampleKey = explicit || (isOliviaProfile && medicaidRenewalEnv.defaultSample) || '';
     const isSample = medicaidRenewalEnv.sampleDataEnabled && sampleKey && MEDICAID_SAMPLE_PATIENTS[sampleKey];
 
@@ -2177,8 +2121,13 @@ export function createAthenaEmbedApp(overrides = {}) {
   // eligibility role), so the field can no longer be supplied; a stray submit
   // now skips it as not_writable_via_app. Keep in lockstep with
   // DEMOGRAPHIC_POST_FIELD_KEYS in public/js/app.js.
+  // 'preferred_name' REMOVED 2026-12-05 with the M2 Demographics rebuild
+  // (C-31, ruling D-135): the Preferred name row left the field set, so the
+  // app no longer supplies it; a stray submit skips it as
+  // not_writable_via_app. (Marital status and emergency contact, D-136, were
+  // never in this set.) Keep in lockstep with DEMOGRAPHIC_POST_FIELD_KEYS in
+  // app.js.
   const ORION_WRITABLE_DEMOGRAPHIC_FIELDS = new Set([
-    'preferred_name',
     'date_of_birth',
     'gender',
     'mobile_phone',
@@ -2311,8 +2260,11 @@ export function createAthenaEmbedApp(overrides = {}) {
   //     be a value that can be updated in athena via the PUT and should
   //     definitely be used in the POST")** — one field per athena/Orion write
   //     field, because a composed display line could never map back onto them.
-  //   - policyholder_ssn: still excluded — the app displays masked-last-4
-  //     only and never holds a full SSN to post.
+  //   - policyholder_ssn: still excluded — and since 2026-11-14 (C-04) the
+  //     sidecar never reads or shows the policyholder SSN at all.
+  //   - 2026-11-14 (C-06): the insurance write carries NO plan name, payer id
+  //     or SSN — athena can't write them; a plan or payer difference is a
+  //     carrier change.
   //   - copay / status: read-only projections, not writable coverage fields.
   const ORION_WRITABLE_COVERAGE_FIELDS = new Set([
     'member_id',
@@ -2380,7 +2332,22 @@ export function createAthenaEmbedApp(overrides = {}) {
         skipped.push({ priority, field: null, reason: 'no_writable_fields' });
         continue;
       }
-      items.push({ priority, fields });
+      // 2026-11-14 — what the item IS. A CREATE (C-07) must state staff's
+      // "Apply to all future appointments" choice (D-210): athena's
+      // updateappointments, true or false, never defaulted. A member-ID
+      // REPLACE (D-213) must arrive confirmed; the server re-derives the kind
+      // from the on-file member ID below rather than trusting the label.
+      if (entry.create === true) {
+        if (typeof entry.updateAppointments !== 'boolean') {
+          return res.status(400).json({
+            error: 'update_appointments_required',
+            message: 'A new policy must say whether it applies to all future appointments (updateAppointments: true or false).',
+          });
+        }
+        items.push({ priority, fields, create: true, updateAppointments: entry.updateAppointments });
+        continue;
+      }
+      items.push({ priority, fields, replaceConfirmed: entry.replaceConfirmed === true });
     }
 
     if (items.length === 0) {
@@ -2476,6 +2443,19 @@ export function createAthenaEmbedApp(overrides = {}) {
     // package id, so it is skipped honestly here instead of sent to fail.
     const coverages = [];
     for (const item of items) {
+      // A create never targets the policy on file at its rank — not even when
+      // it replaces it (the incumbent is cancelled, then the new policy is
+      // created). Live create stays refused until C-07's platform-side package
+      // lookup exists; the choice is recorded so the refusal is the only gap.
+      if (item.create) {
+        skipped.push({
+          priority: item.priority,
+          field: null,
+          reason: 'create_requires_athena_package_id',
+          updateappointments: item.updateAppointments,
+        });
+        continue;
+      }
       const current = currentByPriority.get(item.priority);
       const coverageId = current && typeof current.coverage_id === 'string' && current.coverage_id
         ? current.coverage_id
@@ -2505,6 +2485,20 @@ export function createAthenaEmbedApp(overrides = {}) {
       const carryMember = !('member_id' in item.fields) && onFileMemberId
         ? { member_id: onFileMemberId }
         : {};
+      // D-213 (2026-11-14): a member-ID change that fails the 5-character
+      // rule is a REPLACE (Orion deletes and creates — a new athena record).
+      // It is refused unless staff confirmed it in the sidecar. The carrier is
+      // unchanged by construction (the item targets the on-file coverage_id),
+      // and the package-id carry below sends the existing package id.
+      if ('member_id' in item.fields &&
+          memberIdChangeKind(onFileMemberId, item.fields.member_id) === 'replace' &&
+          !item.replaceConfirmed) {
+        return res.status(409).json({
+          error: 'replace_requires_confirmation',
+          message: 'This member ID change replaces the policy in athena with a new record; confirm the replace before posting.',
+          priority: item.priority,
+        });
+      }
       // PACKAGE-ID CARRY (bridge, 2026-08-19): platform PR #3149 relaxed
       // Orion's DTO (athena_package_id optional with coverage_id) and made the
       // FR-152 read project the on-file value — but MISSED the action-handler's

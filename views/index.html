@@ -14,9 +14,9 @@
       <div class="state-icon" aria-hidden="true">⏳</div>
       <h1>Waiting for patient context</h1>
       <p class="muted">
-        This app is waiting for NextGen to provide a patient. Open it from within a
-        patient's chart in NextGen, and the matching FrontRunner profile will load
-        automatically.
+        This app is waiting for NextGen to provide a patient. Open it from the
+        patient's chart in NextGen Enterprise, and the matching FrontRunner profile
+        will load automatically.
       </p>
     </section>
 
@@ -44,10 +44,9 @@
           </div>
           <div class="identity-meta">
             <span>MRN <strong id="p-mrn">—</strong></span>
-            <span>Enterprise <strong id="p-enterprise">—</strong></span>
-            <span>Practice <strong id="p-practice">—</strong></span>
-            <span>Encounter <strong id="p-encounter">—</strong></span>
+            <span>DOB <strong id="p-dob">—</strong></span>
           </div>
+          <div class="identity-meta ng-org-line"><span id="p-org">—</span></div>
         </div>
         <button type="button" id="post-data-btn" class="btn">Post Data</button>
         <button type="button" id="rtv-btn" class="btn">Real-Time Verification</button>
@@ -68,7 +67,11 @@
           <h2>Demographics</h2>
           <div class="kv">
             <!-- Language / Gender identity / Preferred contact method rows
-                 REMOVED 2026-08-19 (Craig's demographics field-set review). -->
+                 REMOVED 2026-08-19 (Craig's demographics field-set review).
+                 Preferred name, Marital status and Emergency contact REMOVED
+                 2026-12-05 (M2 rebuild; C-31, D-135, D-136). "Mobile" and
+                 "Home" below are short forms of "Mobile phone" / "Home phone". -->
+            <!-- NextGen (SC-DAT-01) keeps preferred name and marital status. -->
             <div class="kv-row"><span class="kv-label">Preferred name</span><span class="kv-value" id="d-preferred">—</span></div>
             <div class="kv-row"><span class="kv-label">Marital status</span><span class="kv-value" id="d-marital">—</span></div>
             <div class="kv-row"><span class="kv-label">Race</span><span class="kv-value" id="d-race">—</span></div>
@@ -84,7 +87,6 @@
             <div class="kv-row"><span class="kv-label">Home</span><span class="kv-value" id="c-home">—</span></div>
             <div class="kv-row"><span class="kv-label">Email</span><span class="kv-value" id="c-email">—</span></div>
             <div class="kv-row kv-wide"><span class="kv-label">Address</span><span class="kv-value" id="c-address">—</span></div>
-            <div class="kv-row kv-wide"><span class="kv-label">Emergency</span><span class="kv-value" id="c-emergency">—</span></div>
           </div>
         </section>
 
@@ -113,6 +115,13 @@
         <div class="card-grid"></div>
       </div>
 
+      <!-- Tab 3: Clearline. Hidden by default; shown when the Clearline tab is
+           selected (wireTabs). Shell only for now — the MRF Data Explorer and
+           Claim Validation cards mount into this grid in upcoming steps. -->
+      <div id="tab-clearline" class="tab-panel" hidden>
+        <div class="card-grid"></div>
+      </div>
+
       <!-- Tab 4: Medicaid Renewal. Hidden by default; shown when the Medicaid
            Renewal tab is selected (wireTabs). One modal for the open patient,
            built in app.js (renderMedicaidRenewalTab) from
@@ -129,13 +138,14 @@
   <aside id="demo-panel" class="demo-panel" aria-label="Demo controls" hidden>
     <div class="demo-head">
       <span class="badge badge-amber">Demo mode</span>
-      <span class="muted">NextGen state switcher (demo only)</span>
+      <span class="muted">NextGen prototype — all data is synthetic</span>
     </div>
     <div class="demo-states">
       <label for="ng-state-select" class="muted">Show state (PRD §13):</label>
       <select id="ng-state-select" class="ng-select"></select>
       <button type="button" class="btn btn-sm" id="ng-state-reset">Reset</button>
     </div>
+    <label class="demo-states muted"><input type="checkbox" id="ng-show-next" /> Show the Appointment tab (Next phase, not v1)</label>
     <output id="demo-output" class="demo-output"></output>
   </aside>
 

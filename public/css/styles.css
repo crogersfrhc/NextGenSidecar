@@ -387,7 +387,8 @@ code {
      window. Centered (margin auto), matching the rest of the layout. Everything
      inside — patient banner, tab bar, readiness panel, single-column cards — then
      lays out within this column. */
-  max-width: 600px;
+  /* NextGen (SC-NFR-02): one responsive column for the tab and the floating window. */
+  max-width: 760px;
   margin: 0 auto;
 }
 
@@ -2160,8 +2161,24 @@ h3.mr-cp-current-title {
   overflow: hidden;
 }
 
-.mr-dialog > .mr-savebar {
-  margin: 0 -16px;
+/* Step 1 check dialog (V2's CheckDialog): question, last run, outcome. */
+.mr-check-status p {
+  margin: 0;
+  font-size: 13px;
+  color: var(--mr-text);
+  line-height: 1.4;
+}
+
+.mr-check-status .mr-check-question {
+  font-weight: 600;
+}
+
+.mr-check-status .mr-check-last {
+  margin-top: 4px;
+}
+
+.mr-check-status .mr-check-failed {
+  color: hsl(var(--status-destructive-fg));
 }
 
 .mr-dialog-title {
@@ -2493,6 +2510,29 @@ h3.mr-cp-current-title {
   }
 }
 
+/* 2026-12-04 (Craig, item 14 — mirrors the Insurance modal's items 1-2):
+   member ID line under the Medicaid "Member ID to fix" field — amber with a
+   warning sign for a replace, plain muted text for an update — and the
+   danger-toned Replace policy confirm. */
+.member-id-status {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.member-id-status.is-update {
+  color: hsl(215.4 16.3% 43%);
+  font-weight: 400;
+}
+.member-id-status.is-replace {
+  color: #b45309;
+  font-weight: 600;
+}
+.mr-btn-danger {
+  background: #dc2626;
+  border-color: #dc2626;
+  color: #fff;
+}
+
 /* ---- NextGen: PRD §13 experience states (nextgenStates.js) ---------------- */
 .demo-states { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .demo-states .muted { color: rgba(255, 255, 255, 0.75); }
@@ -2516,3 +2556,22 @@ h3.mr-cp-current-title {
 .ng-pair-help { margin-top: 8px !important; font-size: 12px; }
 .ng-btn-secondary { background: #fff; color: var(--text-strong); border: 1px solid #cbd5e1; min-height: 40px; }
 .ng-btn-secondary:hover { background: #f1f5f9; border-color: #94a3b8; }
+.ng-req { margin-top: 10px; font-size: 11px; color: #94a3b8; letter-spacing: 0.02em; }
+.ng-pair-err { color: #b91c1c !important; }
+.ng-ok { color: #15803d; font-weight: 500; }
+.ng-disabled { opacity: 0.55; cursor: not-allowed; }
+.ng-org-line { margin-top: 2px; opacity: 0.85; font-size: 12px; }
+.optgroup-hint { color: #64748b; }
+/* Coverage order dialog (SC-WRT-05) */
+.ng-overlay { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.55); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 1200; }
+.ng-dialog { background: #fff; border-radius: 12px; width: 100%; max-width: min(560px, 100%); box-shadow: 0 20px 45px rgba(0,0,0,0.28); overflow: hidden; }
+.ng-dialog-head { padding: 14px 16px; color: #fff; background-image: linear-gradient(135deg, #1e3a5f 0%, #2c5282 100%); }
+.ng-dialog-title { font-family: Manrope, Inter, sans-serif; font-size: 16px; font-weight: 600; }
+.ng-dialog-sub { font-size: 12px; opacity: 0.85; margin-top: 2px; }
+.ng-dialog-body { padding: 14px 16px; }
+.ng-dialog-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 16px; border-top: 1px solid #e2e8f0; background: #f8fafc; }
+.ng-order-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #f1f5f9; }
+.ng-order-plan { font-weight: 600; color: #0f172a; }
+.ng-order-meta { font-size: 12px; }
+.ng-order-select { min-width: 130px; border-color: #cbd5e1; color: #0f172a; }
+.ng-order-msg { min-height: 1.2em; margin-top: 10px; font-size: 13px; }

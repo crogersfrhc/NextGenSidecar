@@ -35,6 +35,9 @@ const shim = `/* Static build: answers the prototype's /api calls in the browser
       var copy = JSON.parse(JSON.stringify(MEDICAID)); copy.fetchedAt = new Date().toISOString(); return json(200, copy);
     }
     if (m === 'POST' && /^\\/api\\/medicaid-renewal\\/[^/]+\\/actions\\//.test(p)) return json(200, { ok: true, simulated: true });
+    // Checks: the server answers 409 demo_mode and the app runs its own mock.
+    if (m === 'POST' && /^\\/api\\/patient\\/[^/]+\\/(demographics|eligibility)-check$/.test(p))
+      return json(409, { error: 'demo_mode' });
     if (m === 'POST' && (p === '/api/patient/demographics' || p === '/api/patient/insurance'))
       return json(409, { error: 'live_lane_not_configured', message: 'Prototype: posting is simulated.' });
     return json(404, { error: 'not_in_prototype', message: 'Not part of the NextGen prototype.' });

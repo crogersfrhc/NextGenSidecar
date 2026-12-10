@@ -41,6 +41,12 @@
   // — one lane's failure never poses as the other's data.
   var currentAthenaCoverage = null;
   var currentAthenaCoverageMeta = { source: 'simulated', error: null };
+  // M2 Demographics (C-31; rebuilt 2026-12-05): a scenario patient's MOCK
+  // athena values, record state and posting outcome (the envelope's `c31`
+  // block; null for every other patient), plus the scenario catalog for the
+  // prototype-only state switcher in the Demographic tab.
+  var currentC31 = null;
+  var currentC31Catalog = [];
   // 36: the separate Fee Estimations card (and its openFeeEstimationModal
   // handle + expand-state flags) is fully retired — fee estimates are no
   // longer separate from GFEs (Prod parity, Craig 2026-08-17); the GFE card
@@ -196,11 +202,15 @@
   // Coalesces overlapping refreshes so rapid repeated actions stay idempotent.
   var frontRunnerRefreshInFlight = false;
 
+  // Returns a promise that settles once the re-pull has rendered (or failed),
+  // so a caller can act on the refreshed values (Insurance Discovery step 3).
+  // A call while one is in flight joins that one.
+  var frontRunnerRefreshPromise = null;
   function refreshFrontRunnerData() {
-    if (!currentAthenaContext || !currentAthenaContext.patientId) return;
-    if (frontRunnerRefreshInFlight) return;
+    if (!currentAthenaContext || !currentAthenaContext.patientId) return Promise.resolve();
+    if (frontRunnerRefreshInFlight) return frontRunnerRefreshPromise || Promise.resolve();
     frontRunnerRefreshInFlight = true;
-    fetchPatient(currentAthenaContext.patientId, currentAthenaContext.encounterId)
+    frontRunnerRefreshPromise = fetchPatient(currentAthenaContext.patientId, currentAthenaContext.encounterId)
       .then(function (payload) {
         warnOnRequestedPatientIdMismatch(payload, currentAthenaContext);
         renderProfile(payload, currentAthenaContext);
@@ -214,6 +224,7 @@
       .then(function () {
         frontRunnerRefreshInFlight = false;
       });
+    return frontRunnerRefreshPromise;
   }
 
   // 30C: id-threading tripwire — when the app booted with an athena-source
@@ -239,6 +250,8 @@
   // threaded from the /app redirect params) and 'athena-message' (28C, the
   // documented patientContextChanged message normalized by the bridge).
   // Demo/standalone contexts have no source flag and stay false.
+  function fmtNgDate(iso) { var m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || ''); return m ? m[2] + '/' + m[3] + '/' + m[1] : iso; }
+
   function isAthenaSourceContext(context) {
     var src = context && context.raw && context.raw.source;
     return src === 'athena' || src === 'athena-message';
@@ -246,12 +259,25 @@
 
   function renderProfile(payload, context) {
     var p = payload.patient;
+    // DEMO-ONLY (?ins=): FrontRunner-side stand-ins for the Insurance modal
+    // states of 2026-11-14. Applied to every fresh payload (idempotent), so a
+    // refresh after a check keeps the demo state. No-op without the switch.
+    applyInsDemoToProfile(p);
+    // Insurance Discovery step 3 (U2): once a run in this session recorded
+    // what it found, FrontRunner's side shows it on every refresh.
+    seedDiscoveryStore(payload);
+    applyDiscoveryAfterRun(p);
     currentPatient = p;
+    scheduleInsDemo();
+    seedEligibilityStore(payload);
+    seedDemographicsCheckStore(payload);
     currentAthenaDemographics = payload.athenaDemographics || null;
     currentAthenaDemographicsMeta = {
       source: payload.athenaDemographicsSource || 'simulated',
       error: payload.athenaDemographicsError || null,
     };
+    currentC31 = payload.c31 || null;
+    currentC31Catalog = payload.c31Catalog || [];
     currentAthenaCoverage = payload.athenaCoverage || null;
     currentAthenaCoverageMeta = {
       source: payload.athenaCoverageSource || 'simulated',
@@ -266,12 +292,11 @@
     // header shows the patient id only: no "· Encounter #" suffix and no
     // data-source pill. Demo/standalone contexts (no source flag) render
     // exactly as before.
-    // NextGen: header always shows the patient's name (NextGen launch gives
-    // personId + encounterId; the name comes from the FrontRunner patient).
+    // NextGen (13.1): name, MRN and DOB, plus the enterprise and practice names.
     setText('p-name', p.name.full);
-    setText('p-enterprise', (p.nextgen && p.nextgen.enterprise) || '\u2014');
-    setText('p-practice', (p.nextgen && p.nextgen.practice) || '\u2014');
-    setText('p-encounter', (context && context.encounterId) || (p.nextgen && p.nextgen.encounterId) || '\u2014');
+    window.__ngPatient = p;
+    setText('p-dob', p.dateOfBirth ? fmtNgDate(p.dateOfBirth) : '\u2014');
+    setText('p-org', (p.nextgen && [p.nextgen.enterpriseName, p.nextgen.practiceName].filter(Boolean).join(' \u00B7 ')) || '\u2014');
     setText('p-mrn', bareMrn(p.mrn));
     setText('p-status', p.status);
     // The header's profile-source pill ("Mock profile: …", later "Live
@@ -281,9 +306,9 @@
     // Demographics
     // Gender identity / Preferred language / Preferred contact method rows
     // REMOVED 2026-08-19 (Craig's demographics field-set review): no insurance-
-    // discovery or eligibility role. Marital status / Race / Ethnicity ruled
-    // KEEP for now, same review.
-    setText('d-preferred', p.name.preferred);
+    // discovery or eligibility role. Preferred name and Marital status
+    // REMOVED 2026-12-05 (M2 rebuild; C-31, D-135, D-136).
+    setText('d-preferred', p.name && p.name.preferred);
     setText('d-marital', p.maritalStatus);
     setText('d-race', p.race);
     setText('d-ethnicity', p.ethnicity);
@@ -295,20 +320,8 @@
     setText('c-home', p.contact.homePhone);
     setText('c-email', p.contact.email);
     setText('c-address', fmtAddress(p.address));
-    // Orion's projection can carry null relationship/phone — render only the
-    // parts that exist rather than a literal "(null)".
-    setText(
-      'c-emergency',
-      p.emergencyContact
-        ? [
-            p.emergencyContact.name,
-            p.emergencyContact.relationship ? '(' + p.emergencyContact.relationship + ')' : null,
-            p.emergencyContact.phone ? '· ' + p.emergencyContact.phone : null,
-          ]
-            .filter(Boolean)
-            .join(' ')
-        : '—',
-    );
+    // Emergency contact REMOVED 2026-12-05 (M2 rebuild; C-31, D-135):
+    // FrontRunner has never held it.
 
     // Insurance — Step 19: rendered as the richer Clearline layout from the
     // payload + INSURANCE_CARD_ENRICHMENT (replaces the old static kv fill).
@@ -373,16 +386,16 @@
     // Financial Clearance (handoff 2026-10-30) — status card that expands to
     // Run Financial Clearance + read-only Income & Household. Fetches once per
     // patient; mounts before wireCollapsibleCards() so it collapses too.
-    // NextGen: removed — renderFinancialClearanceCard(p, context);
+    // NextGen: not in v1 — renderFinancialClearanceCard(p, context);
 
     // Member Eligibility (Step 12A) — input-driven TPA member-benefits lookup on
     // the Pre Check-In tab; not patient-scoped. Mounts into the same grid before
     // wireCollapsibleCards() runs, so it collapses like the others.
-    // NextGen: removed — renderMemberEligibilityCard();
+    // NextGen: not in v1 — renderMemberEligibilityCard();
 
     // Appointments (Step 25B) — the Appointment tab's primary surface (replaces
     // the encounter banner); mounts FIRST in that tab's grid, before the GFE card.
-    // NextGen: removed — renderAppointmentsCard(p);
+    renderAppointmentsCard(p);
 
     // Good Faith Estimates (No Surprises Act; sits after Real-Time
     // Verification — the one estimate surface, see the Step-36 note above).
@@ -390,10 +403,10 @@
 
     // Rate Search (MRF-SIDECAR, D-105) — the MRF launcher card on the Clearline
     // tab. Mounts before wireCollapsibleCards() runs, so it collapses like the others.
-    // NextGen: removed — renderMrfRateSearchCard(p);
+    // NextGen: not in v1 — renderMrfRateSearchCard(p);
 
     // Claim Validation (Step 24D1) — second Clearline card, after MRF.
-    // NextGen: removed — renderClaimValidationCard(p);
+    // NextGen: not in v1 — renderClaimValidationCard(p);
 
     // Medicaid Renewal tab — one modal for the open patient. Fetches once per
     // patient (a same-patient re-render repaints from its own state).
@@ -868,11 +881,146 @@
   // inside runEligibilityCheck is unchanged: a MANUAL eligibility run still
   // fails ("subscriber not found") until discovery has found the insurance,
   // and passes after — insuranceDiscovered remains that causal signal.
-  function runInsuranceDiscovery(btn) {
+  // Insurance Discovery handoff, step 2: the Insurance modal's message-line
+  // wording (spec 4.1). The guard is the portal's "Active Coverage Exists"
+  // dialog, shortened (InsuranceTab.tsx, frhc-platform origin/staging
+  // ef00fdba0); the in-progress line is today's copy, unchanged.
+  var DISCOVERY_GUARD_TEXT = 'Active coverage is already on file. Discovery is usually run when no active coverage is known.';
+  var DISCOVERY_IN_PROGRESS_TEXT = 'Discovery in progress. FrontRunner insurance data will refresh once complete.';
+
+  // Does FrontRunner have active coverage on file? The platform's rule
+  // (activeInsuranceWhere, website features/patient-management/api/
+  // insurance.ts at origin/staging ef00fdba0): a coverage with no termination
+  // date, or one today or later — effective date and status do not count.
+  // Applied to FrontRunner's Primary and Secondary policies (Craig
+  // 2026-12-06, item 5); athena's policies and case policies never count.
+  // V2: the platform should answer this itself (contract gap), not the sidecar.
+  function frontRunnerHasActiveCoverage(p) {
+    var ins = p && p.insurance;
+    if (!ins) return false;
+    var today = rtvToday();
+    return ['primary', 'secondary'].some(function (rank) {
+      var pol = ins[rank];
+      if (!pol || !pol.payer) return false;
+      var term = pol.terminationDate ? String(pol.terminationDate).slice(0, 10) : '';
+      return !term || term >= today;
+    });
+  }
+
+  // ==== Insurance Discovery outcomes (handoff step 3) ========================
+  // DISC_STORE holds the patient on screen's discovery block (the mock's
+  // `discovery`: what the next run returns) and this session's last run.
+  // Seeded once per patient; a different patient reseeds it, which also
+  // drops a recorded found policy (U2: reload or patient switch resets).
+  // athenaSim: simulated athena values by rank and field (mock mode only) —
+  // the scenario's own (disc-found-matches), plus athena's values from just
+  // before a run that changed FrontRunner (disc-found-differs: athena still
+  // holds the old policy; only FrontRunner learned the new one).
+  var DISC_STORE = { key: null, run: null, lastRun: null, afterRun: null, athenaSim: {} };
+  function seedDiscoveryStore(payload) {
+    var key = String((payload && payload.requestedPatientId) || (payload && payload.patient && payload.patient.id) || '');
+    if (DISC_STORE.key === key) return;
+    var d = (payload && payload.discovery) || null;
+    DISC_STORE = {
+      key: key, run: (d && d.run) || null, lastRun: null, afterRun: null,
+      athenaSim: JSON.parse(JSON.stringify((d && d.athenaSimulated) || {})),
+    };
+  }
+  function discAthenaSimulated(rank, field, fallback) {
+    var byRank = DISC_STORE.athenaSim && DISC_STORE.athenaSim[rank];
+    return byRank && Object.prototype.hasOwnProperty.call(byRank, field) ? byRank[field] : fallback;
+  }
+  // Before a found run changes FrontRunner's values, keep athena's current
+  // (simulated) values for those fields, read from the same defs the tabs use.
+  var DISC_FIELD_LABELS = { memberId: 'Member ID', groupNumber: 'Group number' };
+  function pinAthenaBeforeRun(after) {
+    Object.keys(after).forEach(function (rank) {
+      var defs = buildInsuranceDefs(currentPatient, rank) || [];
+      Object.keys(after[rank]).forEach(function (f) {
+        var label = DISC_FIELD_LABELS[f];
+        var def = null;
+        defs.forEach(function (d) { if (d.label === label) def = d; });
+        if (!def) return;
+        if (!DISC_STORE.athenaSim[rank]) DISC_STORE.athenaSim[rank] = {};
+        if (!Object.prototype.hasOwnProperty.call(DISC_STORE.athenaSim[rank], f)) DISC_STORE.athenaSim[rank][f] = def.existing;
+      });
+    });
+  }
+  // U2 (Craig 2026-12-06): discovery records the policy it found in
+  // FrontRunner; the prototype's stand-in applies the found values to
+  // FrontRunner's side of the profile (like the ?ins= demo modes).
+  function applyDiscoveryAfterRun(p) {
+    var after = DISC_STORE.afterRun;
+    if (!after || !p || !p.insurance) return;
+    Object.keys(after).forEach(function (rank) {
+      if (!p.insurance[rank]) return;
+      Object.keys(after[rank]).forEach(function (f) { p.insurance[rank][f] = after[rank][f]; });
+    });
+  }
+  // The outcome kind of a run: found | none | inconclusive | failed |
+  // not_sent | not_permitted | transport_error (items 6, 10, 12, A).
+  function discoveryOutcomeKind(run) {
+    if (!run) return 'transport_error';
+    if (run.outcome === 'transport_error') return 'transport_error';
+    if (run.outcome && run.outcome !== 'result') return run.outcome;
+    var r = run.result || {};
+    if (r.coveragesFound > 0) return 'found';
+    return r.conclusive ? 'none' : 'inconclusive';
+  }
+  // The platform's verdict for a run without a conclusive answer
+  // (DiscoveryRunSummary.tsx, origin/staging ef00fdba0), used as the
+  // discovery check's reason (3 of 7).
+  function discoveryVerdict(r) {
+    r = r || {};
+    if (r.partialResult || r.rateLimited) return 'Search incomplete';
+    if (r.payersChecked === 0) return 'No carriers were searched';
+    return 'No conclusive answer';
+  }
+  function plural(n, one, many) { return n + ' ' + (n === 1 ? one : many); }
+  // The message line's text for a finished run (items 9, 11, 12, A). For a
+  // found run this is the lead; discoveryFinished adds the athena comparison.
+  function discoveryOutcomeMessage(last) {
+    var r = last.result || {};
+    var ref = r.runReference ? ' Reference ' + r.runReference + '.' : '';
+    var carriers = r.payersChecked == null ? '' : ' across ' + plural(r.payersChecked, 'carrier', 'carriers') + ' searched';
+    switch (last.kind) {
+      case 'found':
+        return 'Discovery found ' + plural(r.coveragesFound, 'active coverage option', 'active coverage options') +
+          carriers + (r.partialResult || r.rateLimited ? ' (search incomplete)' : '');
+      case 'none':
+        return 'Discovery found no active coverage' + carriers + '.';
+      case 'inconclusive':
+        return r.summary || 'Discovery could not reach a conclusive answer.';
+      case 'failed':
+      case 'not_sent':
+        return 'Insurance Discovery \u2014 no coverage answer: ' + (r.summary || '') + ref;
+      case 'not_permitted':
+        return 'Insurance Discovery not permitted.';
+      default: {
+        var e = last.error || {};
+        var eref = e.reference ? ' Reference ' + e.reference + '.' : '';
+        return (e.title || 'Temporarily unavailable') + ': ' +
+          (e.message || "We couldn't complete insurance discovery just now, and the problem has been logged for us to look at. Try again shortly.") + eref;
+      }
+    }
+  }
+  // A run the platform recorded but that returned no coverage answer: one
+  // History row marked Failed, no stamps (item B).
+  function recordFailedDiscoveryRun() {
+    RTV_SEED_HISTORY.unshift({ date: rtvToday(), services: 'Insurance Discovery', status: 'Failed' });
+    return refreshFrontRunnerData();
+  }
+
+  // onDone(last), optional: called once the run's state changes and
+  // FrontRunner's refresh have settled — the Insurance modal shows the
+  // outcome from it (step 3). Other callers pass none and behave as before.
+  function runInsuranceDiscovery(btn, onDone) {
     // Pending state: disable + relabel so it can't be double-clicked across the
     // ~1s mock phase. Guard against re-entry if the click somehow repeats.
+    var originalLabel = null;
     if (btn) {
       if (btn.disabled) return;
+      originalLabel = btn.textContent;
       btn.disabled = true;
       btn.classList.add('is-pending');
       btn.textContent = 'Running discovery\u2026';
@@ -897,7 +1045,53 @@
       // (Ruled Craig 2026-08-14: the RTV modal's scoped run applies the
       // included data too, which is why the rule lives in the door and not
       // here.)
-      runEligibilityCheck({ label: 'Insurance Discovery', services: ['discovery'] });
+      // Insurance Discovery step 3: what this run returned (the mock's
+      // `discovery.run`; no block = the prototype's old always-found run).
+      var run = DISC_STORE.run;
+      var kind = run ? discoveryOutcomeKind(run) : 'found';
+      var last = {
+        kind: kind,
+        result: run ? run.result : null,
+        error: run ? run.error : null,
+        finishedAt: new Date().toISOString(),
+      };
+      DISC_STORE.lastRun = last;
+      var settled;
+      if (kind === 'found') {
+        if (run && run.frontRunnerAfterRun) {
+          pinAthenaBeforeRun(run.frontRunnerAfterRun);
+          DISC_STORE.afterRun = run.frontRunnerAfterRun;
+        }
+        settled = runEligibilityCheck({ label: 'Insurance Discovery', services: ['discovery'] });
+      } else if (kind === 'none' || kind === 'inconclusive') {
+        // The run completed and answered: discovery stamps, eligibility does
+        // not (item 2).
+        settled = runEligibilityCheck({
+          label: 'Insurance Discovery', services: ['discovery'], discoveryFoundCoverage: false,
+          discoveryInconclusive: kind === 'inconclusive' ? discoveryVerdict(last.result) : null,
+        });
+      } else if (kind === 'failed' && run && run.recorded) {
+        settled = recordFailedDiscoveryRun();
+      } else {
+        // Not sent, not permitted, or the call itself failed: the platform
+        // kept no record (or the sidecar cannot know), so nothing is recorded.
+        settled = Promise.resolve();
+      }
+      if (typeof onDone === 'function') {
+        Promise.resolve(settled).then(function () {
+          if (chainAborted()) return;
+          onDone(last);
+        });
+      }
+      // Restore the clicked button (2026-11-14 fix). The readiness panel
+      // re-renders its button, which hid this; the Insurance modal's header
+      // button is NOT re-rendered and stayed "Running discovery…" forever.
+      // Restoring a detached button is harmless.
+      if (btn) {
+        btn.disabled = false;
+        btn.classList.remove('is-pending');
+        btn.textContent = originalLabel;
+      }
     }, 1000);
   }
 
@@ -989,6 +1183,10 @@
     amber: '#b45309',
     amberBg: 'rgba(245, 158, 11, 0.12)',
     mono: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+    // Style-alignment spec §1 / §2.1 (2026-10-21): platform heading font and
+    // info tone, used by the "Update appointments to match?" offer.
+    headingFont: 'Manrope, Inter, sans-serif',
+    infoBg: 'hsl(214 95% 93%)', infoFg: 'hsl(224 76% 48%)', infoBorder: 'hsl(213 97% 87%)',
   };
 
   function css(node, styles) {
@@ -1362,6 +1560,64 @@
   // the 26D run capture and the live Submit-label math read the DOM. A
   // diff-first bar (delta summary + "Show only differences" toggle) tops
   // every comparison tab (the 26A lesson).
+  // ---- Shared comparison controls (insurance tabs + the M2 Demographic tab) ----
+  // One look for both (D-364): a "Select all" link under the FrontRunner and
+  // athena headings, a radio + value per source, and a Custom radio + input.
+  function cmpSelectAllButton(heading, src, count) {
+    var all = document.createElement('button');
+    all.type = 'button';
+    all.className = 'cmp-select-all';
+    all.setAttribute('data-source', src);
+    all.textContent = 'Select all';
+    all.setAttribute('aria-label',
+      'Select ' + heading + ' for all ' + count + (count === 1 ? ' field' : ' fields'));
+    css(all, {
+      marginTop: '3px', padding: '0', border: 'none', background: 'none',
+      font: 'inherit', fontSize: '12px', fontWeight: '600',
+      color: src === 'frhc' ? THEME.navy : THEME.slate500,
+      textDecoration: 'underline', cursor: 'pointer',
+    });
+    return all;
+  }
+  function cmpSourceCell(name, srcVal, value, checked, highlight) {
+    var wrap = document.createElement('label');
+    css(wrap, {
+      display: 'flex', alignItems: 'flex-start', gap: '6px', cursor: 'pointer',
+      fontSize: '12px', color: THEME.slate900, minWidth: '0',
+    });
+    var radio = document.createElement('input');
+    radio.type = 'radio';
+    radio.name = name;
+    radio.value = srcVal;
+    radio.checked = checked;
+    css(radio, { accentColor: THEME.navy, marginTop: '2px', flex: 'none' });
+    var span = el('span', null, value);
+    css(span, { minWidth: '0', overflowWrap: 'break-word' });
+    if (highlight) {
+      css(span, { color: THEME.amber, background: THEME.amberBg, borderRadius: '4px', padding: '0 4px' });
+    }
+    wrap.appendChild(radio);
+    wrap.appendChild(span);
+    return { wrap: wrap, radio: radio, span: span };
+  }
+  function cmpCustomRadio(name, rowLabel, multi) {
+    var r = document.createElement('input');
+    r.type = 'radio';
+    r.name = name;
+    r.value = 'custom';
+    r.checked = false;
+    r.setAttribute('aria-label', rowLabel + ' use custom value');
+    css(r, { accentColor: THEME.navy, flex: 'none', marginTop: multi ? '2px' : '0' });
+    return r;
+  }
+  function cmpInputStyles() {
+    return {
+      width: '100%', minWidth: '0', padding: '5px 6px', border: '1px solid ' + THEME.borderInput,
+      borderRadius: '6px', fontSize: '12px', fontFamily: 'inherit', color: THEME.slate900,
+      background: '#fff', boxSizing: 'border-box',
+    };
+  }
+
   function comparisonRows(tabKey, defs, panel) {
     // Columns: label | FrontRunner | athena | Custom (radio + free text).
     // (Heading text only — the internal source keys stay 'frhc' / 'existing',
@@ -1507,19 +1763,7 @@
       c.appendChild(title);
       if (i === 1 || i === 2) {
         var src = i === 1 ? 'frhc' : 'existing';
-        var all = document.createElement('button');
-        all.type = 'button';
-        all.className = 'cmp-select-all';
-        all.setAttribute('data-source', src);
-        all.textContent = 'Select all';
-        all.setAttribute('aria-label',
-          'Select ' + t + ' for all ' + defs.length + (defs.length === 1 ? ' field' : ' fields'));
-        css(all, {
-          marginTop: '3px', padding: '0', border: 'none', background: 'none',
-          font: 'inherit', fontSize: '12px', fontWeight: '600',
-          color: i === 1 ? THEME.navy : THEME.slate500,
-          textDecoration: 'underline', cursor: 'pointer',
-        });
+        var all = cmpSelectAllButton(t, src, defs.length);
         all.addEventListener('click', function () { selectAll(src); });
         c.appendChild(all);
       }
@@ -1544,10 +1788,36 @@
       row.setAttribute('data-tab', tabKey);
       row.setAttribute('data-field', d.label);
       row.setAttribute('data-mismatch', d.infoOnly ? '0' : (mismatch ? '1' : '0'));
+      // An empty FrontRunner side ('—') can never post (the 2026-08-19 guard)
+      // — the eligibility outcome (item 6) counts only postable differences.
+      row.setAttribute('data-frhc-empty', frhc === '—' ? '1' : '0');
       css(row, {
         display: 'grid', gridTemplateColumns: grid, gap: '8px', alignItems: 'center',
         padding: '9px 0', borderBottom: '1px solid ' + THEME.borderSoft,
       });
+      // Row status line (Craig, 2026-12-04 — items 1 and 8): ONE full-width
+      // line under the row, shown only when the chosen value needs saying.
+      //   · Member ID (D-213): "⚠ Replaces this policy" in amber when the
+      //     change replaces the policy; "Updates this policy" in plain muted
+      //     grey when it updates it (an update is an ordinary edit — no
+      //     colour, no chip); nothing when the ID is unchanged.
+      //   · Termination date: "⚠ Past date — can't be posted" in amber when
+      //     the value that would post is before today (Orion drops the whole
+      //     coverage on a past termination date).
+      var statusLine = null;
+      if (d.memberIdRule || d.label === 'Termination date') {
+        statusLine = el('div', d.memberIdRule ? 'member-id-status' : 'term-past-status');
+        statusLine.setAttribute('role', 'status');
+        css(statusLine, { gridColumn: '1 / -1', display: 'none', fontSize: '12px', lineHeight: '1.4' });
+      }
+      function setStatusLine(text, warn) {
+        if (!statusLine) return;
+        statusLine.textContent = text || '';
+        statusLine.setAttribute('data-tone', text ? (warn ? 'warn' : 'muted') : '');
+        css(statusLine, text
+          ? { display: 'block', color: warn ? THEME.amber : THEME.slate500, fontWeight: warn ? '600' : '400' }
+          : { display: 'none' });
+      }
 
       var label = el('div', null, d.label);
       css(label, { fontSize: '12px', color: THEME.slate500, minWidth: '0', overflowWrap: 'break-word' });
@@ -1626,6 +1896,16 @@
         }
         row.setAttribute('data-value', value);
         row.setAttribute('data-delta', delta ? '1' : '0');
+        if (d.memberIdRule) {
+          var kind = delta ? memberIdChangeKind(existing, value, { matchedIds: d.matchedIds }) : null;
+          row.setAttribute('data-member-id-kind', kind || '');
+          setStatusLine(kind === 'replace' ? '\u26A0 Replaces this policy' : kind === 'update' ? 'Updates this policy' : '', kind === 'replace');
+        }
+        if (d.label === 'Termination date') {
+          var pastTerm = delta && insuranceDateIsPast(value);
+          row.setAttribute('data-past-termination', pastTerm ? '1' : '0');
+          setStatusLine(pastTerm ? '\u26A0 Past date \u2014 can\u2019t be posted' : '', true);
+        }
         // Composed rows carry the CHOSEN SOURCE's granular parts for the run
         // capture: the posting functions spread these wire keys into the
         // request instead of a label-mapped single field.
@@ -1633,31 +1913,15 @@
       }
 
       function sourceCell(value, srcVal, checked, isExisting) {
-        var wrap = document.createElement('label');
-        css(wrap, {
-          display: 'flex', alignItems: 'flex-start', gap: '6px', cursor: 'pointer',
-          fontSize: '12px', color: THEME.slate900, minWidth: '0',
-        });
-        var radio = document.createElement('input');
-        radio.type = 'radio';
-        radio.name = name;
-        radio.value = srcVal;
-        radio.checked = checked;
-        css(radio, { accentColor: THEME.navy, marginTop: '2px', flex: 'none' });
+        var cell = cmpSourceCell(name, srcVal, value, checked, isExisting && mismatch);
+        var radio = cell.radio;
         radio.addEventListener('change', function () {
           if (radio.checked) {
             prevNonCustom = srcVal;
             syncRowState();
           }
         });
-        var span = el('span', null, value);
-        css(span, { minWidth: '0', overflowWrap: 'break-word' });
-        if (isExisting && mismatch) {
-          css(span, { color: THEME.amber, background: THEME.amberBg, borderRadius: '4px', padding: '0 4px' });
-        }
-        wrap.appendChild(radio);
-        wrap.appendChild(span);
-        return { wrap: wrap, radio: radio };
+        return { wrap: cell.wrap, radio: radio };
       }
 
       var frhcCell = sourceCell(frhc, 'frhc', true, false);
@@ -1689,21 +1953,11 @@
         display: 'flex', alignItems: d.parts ? 'flex-start' : 'center', gap: '6px',
         fontSize: '12px', color: THEME.slate900, minWidth: '0',
       });
-      customRadio = document.createElement('input');
-      customRadio.type = 'radio';
-      customRadio.name = name;
-      customRadio.value = 'custom';
-      customRadio.checked = false;
-      customRadio.setAttribute('aria-label', d.label + ' use custom value');
-      css(customRadio, { accentColor: THEME.navy, flex: 'none', marginTop: d.parts ? '2px' : '0' });
+      customRadio = cmpCustomRadio(name, d.label, !!d.parts);
       customRadio.addEventListener('change', function () {
         if (customRadio.checked) syncRowState();
       });
-      var inputStyles = {
-        width: '100%', minWidth: '0', padding: '5px 6px', border: '1px solid ' + THEME.borderInput,
-        borderRadius: '6px', fontSize: '12px', fontFamily: 'inherit', color: THEME.slate900,
-        background: '#fff', boxSizing: 'border-box',
-      };
+      var inputStyles = cmpInputStyles();
       var customEntry;
       if (d.parts) {
         customInputs = [];
@@ -1753,6 +2007,7 @@
       row.appendChild(frhcCell.wrap);
       row.appendChild(existingCell.wrap);
       row.appendChild(customWrap);
+      if (statusLine) row.appendChild(statusLine);
       syncRowState(); // initial state: FrontRunner selected
       rowEls.push({ el: row, mismatch: mismatch, select: selectSource });
       panel.appendChild(row);
@@ -1794,16 +2049,6 @@
   function composeAddressLine(a) {
     a = a || {};
     return [a.line1, a.line2, [a.city, a.state].filter(Boolean).join(', '), a.postalCode].filter(Boolean).join(' · ');
-  }
-  // Athena/Orion data can carry null relationship/phone — render only the
-  // parts that exist, never a literal "(null)".
-  function composeEmergencyLine(ec) {
-    ec = ec || {};
-    return ec.name
-      ? [ec.name, ec.relationship ? '(' + ec.relationship + ')' : null, ec.phone ? '· ' + ec.phone : null]
-          .filter(Boolean)
-          .join(' ')
-      : '—';
   }
 
   // --- Source-backed composed rows (Craig, 2026-08-20) ----------------------
@@ -1876,38 +2121,343 @@
     });
   }
 
-  function buildDemographicDefs(p) {
-    var c = p.contact || {};
-    var emergency = composeEmergencyLine(p.emergencyContact);
-    function ex(sim, getter) { return athenaExistingValue(sim, getter); }
-    return [
-      // Full name / Address: source-backed composed rows (Craig, 2026-08-20) —
-      // one displayed line per side, granular parts on the wire. This makes
-      // both fields POSTABLE for the first time (ST-E6's per-part fidelity
-      // requirement satisfied by parts, not by splitting the display string).
-      composedNameDef(ex, p),
-      { label: 'Preferred name', frhc: p.name.preferred, existing: ex(p.name.preferred, function (ath) { return ath.name && ath.name.preferred; }) },
-      { label: 'Date of birth', frhc: p.dateOfBirth, existing: ex(p.dateOfBirth, function (ath) { return ath.dateOfBirth; }) },
-      { label: 'Sex', frhc: p.sex, existing: ex(p.sex, function (ath) { return ath.sex; }) },
-      // Gender identity / Pronouns / Preferred language rows REMOVED 2026-08-19
-      // (Craig's demographics field-set review): no insurance-discovery or
-      // eligibility role. Marital status / Race / Ethnicity ruled KEEP for now.
-      { label: 'Marital status', frhc: p.maritalStatus, existing: ex(p.maritalStatus, function (ath) { return ath.maritalStatus; }) },
-      { label: 'Race', frhc: p.race, existing: ex(p.race, function (ath) { return ath.race; }) },
-      { label: 'Ethnicity', frhc: p.ethnicity, existing: ex('Hispanic', function (ath) { return ath.ethnicity; }) },
-      { label: 'SSN', frhc: p.ssnLast4 ? '•••-••-' + p.ssnLast4 : null, existing: ex(p.ssnLast4 ? '•••-••-' + p.ssnLast4 : null, function (ath) { return ath.ssnLast4 ? '•••-••-' + ath.ssnLast4 : null; }) },
-      // Employer ADDED 2026-08-19 (Craig's field-set review): a discovery
-      // input (employment-based coverage matching). Live EXISTING renders '—'
-      // until Orion ingests/projects employment (demand-spec addendum
-      // 2026-08-19). Display-only: athena's PUT takes employer by employerid,
-      // so the row is deliberately absent from DEMOGRAPHIC_POST_FIELD_KEYS.
-      { label: 'Employer', frhc: p.employer && p.employer.name, existing: ex(p.employer && p.employer.name, function (ath) { return ath.employer && ath.employer.name; }) },
-      { label: 'Mobile phone', frhc: c.mobilePhone, existing: ex((c.mobilePhone || '').replace(/[()]/g, '').replace(/\s+/g, '-'), function (ath) { return ath.contact && ath.contact.mobilePhone; }) },
-      { label: 'Home phone', frhc: c.homePhone, existing: ex(c.homePhone, function (ath) { return ath.contact && ath.contact.homePhone; }) },
-      { label: 'Email', frhc: c.email, existing: ex(c.email, function (ath) { return ath.contact && ath.contact.email; }) },
-      composedAddressDef(ex, p.address),
-      { label: 'Emergency contact', frhc: emergency, existing: ex(emergency, function (ath) { return composeEmergencyLine(ath.emergencyContact); }) },
-    ];
+  // ===========================================================================
+  // Insurance decisions of 2026-11-14 (PM-7 D-210..D-222; contracts C-04,
+  // C-06, C-07, C-09) — shared helpers for the Insurance modal, the full Post
+  // Data modal and the Medicaid Renewal tab.
+  // ---------------------------------------------------------------------------
+  // MEMBER ID RULE (D-213, C-06): a member ID change UPDATES the policy in
+  // place (athena PUT on the same insuranceid) only when the carrier is
+  // unchanged, both IDs are at least 5 characters, and their first 5
+  // characters match ignoring case. Anything else REPLACES it (delete plus
+  // create — a new athena record, so referrals and authorizations tied to the
+  // old one don't follow). Auto and workers' comp case policies compare the
+  // claim number instead (casePolicyComparesClaimNumber); the caller passes
+  // whichever identifier applies. Returns null when nothing changes.
+  // EXCEPTION — PM-7 D-333 (Craig, 2026-12-04; amends D-213, recorded in
+  // C-06): when FrontRunner had ALREADY matched the old and the new ID to
+  // this same policy (opts.matchedIds holds every ID FrontRunner associates
+  // with the policy), the change is an UPDATE whatever the 5-character rule
+  // says. Orion does not apply it yet (owed in C-06), so the server copy
+  // keeps the strict rule and refuses such a live post (409) rather than
+  // letting Orion silently replace the policy.
+  // Mirrored server-side in lib/member-id-rule.js — keep the two in lockstep.
+  function memberIdChangeKind(oldId, newId, opts) {
+    var a = oldId == null ? '' : String(oldId).trim();
+    var b = newId == null ? '' : String(newId).trim();
+    if (a === '—') a = '';
+    if (b === '—') b = '';
+    if (!a || !b) return null;            // no on-file value or nothing entered: not an ID change
+    if (a.toUpperCase() === b.toUpperCase()) return null;
+    if (opts && opts.sameCarrier === false) return 'replace';
+    if (opts && Array.isArray(opts.matchedIds)) {
+      var known = opts.matchedIds.map(function (x) { return String(x).trim().toUpperCase(); });
+      if (known.indexOf(a.toUpperCase()) !== -1 && known.indexOf(b.toUpperCase()) !== -1) return 'update';
+    }
+    if (a.length >= 5 && b.length >= 5 && a.slice(0, 5).toUpperCase() === b.slice(0, 5).toUpperCase()) {
+      return 'update';
+    }
+    return 'replace';
+  }
+  function casePolicyComparesClaimNumber(typeName) {
+    return /auto|workers/i.test(String(typeName || ''));
+  }
+  var MEMBER_ID_REPLACE_CONFIRM_TEXT =
+    'This replaces the policy in NextGen with a new record. Referrals and authorizations tied to the ' +
+    'old policy won\u2019t move to the new one. Replace policy?';
+
+  // PAST TERMINATION DATE (handoff item 12; Craig 2026-12-04 item 8): a
+  // termination date before today can't be posted — Orion drops the whole
+  // coverage — so staff inactivate instead. Accepts YYYY-MM-DD and
+  // MM/DD/YYYY; today itself is not past.
+  var PAST_TERMINATION_REASON = 'Termination date is in the past. Use Inactivate policy instead.';
+  function insuranceDateIsPast(v) {
+    var str = v == null ? '' : String(v).trim();
+    var iso = null;
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(str);
+    if (m) iso = str;
+    m = m ? null : /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(str);
+    if (m) iso = m[3] + '-' + (m[1].length === 1 ? '0' : '') + m[1] + '-' + (m[2].length === 1 ? '0' : '') + m[2];
+    if (!iso) return false;
+    return iso < rtvToday();
+  }
+
+
+  function isoDaysFromToday(n) {
+    var d = new Date();
+    d.setDate(d.getDate() + n);
+    function pad(x) { return (x < 10 ? '0' : '') + x; }
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+  }
+
+  // DEMO-ONLY trigger: ?ins=<mode> sets up (and, in simulated mode, drives
+  // to) one Insurance modal state of 2026-11-14 — same pattern as ?mrf=.
+  // Unknown values are ignored; without the switch nothing here applies.
+  // 2026-12-04: the states of Craig's 14-item rebuild of the modal.
+  var INS_DEMO_MODES = [
+    'member-update', 'member-replace', 'member-matched', 'replace-cancel', 'add-apply-yes', 'add-apply-no',
+    'demote-to-cio', 'post-mismatch', 'post-all-match', 'post-past-only', 'elig-differences',
+    'inactivate', 'no-case-policies', 'past-termination', 'add-self',
+  ];
+  function insDemoMode() {
+    try {
+      var m = new URLSearchParams(window.location.search).get('ins');
+      return INS_DEMO_MODES.indexOf(m) !== -1 ? m : null;
+    } catch (e) {
+      return null;
+    }
+  }
+  // FrontRunner-side stand-ins per mode (what FrontRunner believes now).
+  function applyInsDemoToProfile(p) {
+    var mode = insDemoMode();
+    if (!mode || !p || !p.insurance) return;
+    var ins = p.insurance;
+    if (mode === 'member-update' && ins.primary) ins.primary.memberId = 'XJT884512903-01';
+    if ((mode === 'member-replace' || mode === 'replace-cancel') && ins.secondary) ins.secondary.memberId = 'Q7710022';
+    // D-333 exception: FrontRunner already matched both IDs.
+    if (mode === 'member-matched' && ins.secondary) ins.secondary.memberId = 'AET-W2049913';
+    if (mode === 'past-termination' && ins.primary) ins.primary.terminationDate = isoDaysFromToday(-14);
+    if (mode === 'no-case-policies') p.casePolicies = [];
+  }
+  // The DRIVER: once per page load, after the first profile render, open the
+  // Insurance modal and click through to the mode's state. Steps that POST
+  // run only while the coverage lane is simulated — the demo switch never
+  // writes to a live athena. Every step is an ordinary user click.
+  var insDemoScheduled = false;
+  function scheduleInsDemo() {
+    var mode = insDemoMode();
+    if (!mode || insDemoScheduled) return;
+    insDemoScheduled = true;
+    setTimeout(function () { runInsDemo(mode); }, 600);
+  }
+  function runInsDemo(mode) {
+    if (!currentPatient || !CARD_WORKFLOWS.Insurance) return;
+    var simulated = currentAthenaCoverageMeta.source === 'simulated';
+    function q(sel, root) { return (root || document).querySelector(sel); }
+    function btnText(root, text) {
+      var found = null;
+      (root || document).querySelectorAll('button').forEach(function (b) {
+        if (!found && b.textContent.trim().indexOf(text) === 0) found = b;
+      });
+      return found;
+    }
+    function after(ms, fn) { setTimeout(fn, ms); }
+    function pick(root, sel, value) {
+      var r = null;
+      root.querySelectorAll(sel).forEach(function (x) { if (x.value === value) r = x; });
+      if (r) { r.checked = true; r.dispatchEvent(new Event('change', { bubbles: true })); }
+    }
+    function type(root, label, value) {
+      var i = q('.ins-add-input[data-field="' + label + '"]', root);
+      if (i) { i.value = value; i.dispatchEvent(new Event('input', { bubbles: true })); }
+    }
+    function tab(key) { var t = q('#post-tab-' + key); if (t) t.click(); }
+    function post(key) {
+      if (!simulated) return; // never drive a live write
+      var b = q('#post-panel-' + key + ' .tab-post-btn');
+      if (b && !b.disabled) b.click();
+    }
+    function inactivate(key) {
+      var panel = q('#post-panel-' + key);
+      if (!panel) return;
+      var open = q('.ins-remove-open', panel);
+      if (open) open.click();
+      return panel;
+    }
+    function addPolicy(rank, payer, memberId, disposition, apply) {
+      var add = btnText(postModal, 'Add New Insurance');
+      if (add) add.click();
+      var form = q('.ins-add-form', postModal);
+      if (!form) return;
+      pick(form, '.ins-add-rank', rank);
+      type(form, 'Payer', payer);
+      type(form, 'Member ID', memberId);
+      if (disposition) pick(form, '.ins-add-disposition', disposition);
+      if (apply) pick(form, '.ins-add-apply', apply);
+      var go = q('.ins-add-confirm', form);
+      if (go && !go.disabled) go.click();
+    }
+    CARD_WORKFLOWS.Insurance();
+    after(150, function () {
+      if (mode === 'member-replace' || mode === 'replace-cancel') {
+        tab('secondary');
+        var rb = q('#post-panel-secondary .tab-post-btn');
+        if (rb && !rb.disabled) rb.click(); // opens the D-213 confirmation; posts nothing
+        if (mode === 'replace-cancel') after(150, function () { var c = q('.ins-replace-cancel'); if (c) c.click(); });
+      } else if (mode === 'member-matched') {
+        tab('secondary');
+      } else if (mode === 'add-apply-yes' || mode === 'add-apply-no') {
+        addPolicy('secondary', 'Plan B Health (test)', 'PLB-TEST-0001', 'replace', mode === 'add-apply-yes' ? 'yes' : 'no');
+        after(150, function () { post('secondary'); });
+      } else if (mode === 'add-self') {
+        var ab = btnText(postModal, 'Add New Insurance');
+        if (ab) ab.click();
+      } else if (mode === 'elig-differences') {
+        var disc = btnText(postModal, 'Run Discovery');
+        if (disc) disc.click();
+        // The default patient has active coverage, so Run Discovery asks
+        // first (Insurance Discovery step 2): the demo answers Run anyway.
+        var discAnyway = q('.disc-guard-run', postModal);
+        if (discAnyway) discAnyway.click();
+        var tries = 0;
+        (function waitDiscovery() {
+          var again = btnText(postModal, 'Run Discovery');
+          if (again && !again.disabled) {
+            var chk = btnText(postModal, 'Check Eligibility');
+            if (chk) chk.click();
+            // Discovery just stamped eligibility (A-C1), so this re-run is
+            // inside 30 days and asks first (R5 Q2): the demo answers it.
+            after(50, function () {
+              var ra = q('.elig-rerun-go', postModal);
+              if (ra) ra.click();
+            });
+            return;
+          }
+          if ((tries += 1) < 60) after(250, waitDiscovery);
+        })();
+      } else if (mode === 'no-case-policies') {
+        tab('case-policies');
+      } else if (mode === 'member-update' || mode === 'past-termination') {
+        tab('primary');
+      } else if (mode === 'demote-to-cio') {
+        var panel = inactivate('secondary');
+        var go = panel && q('.ins-remove-go', panel);
+        if (go) go.click();
+        after(150, function () {
+          addPolicy('primary', 'Plan A Health (test)', 'PLA-TEST-0001', 'demote', 'no');
+          after(150, function () { post('primary'); });
+        });
+      } else if (mode === 'post-mismatch' || mode === 'post-all-match' || mode === 'post-past-only') {
+        post('primary');
+      } else if (mode === 'inactivate') {
+        tab('secondary');
+        inactivate('secondary');
+      }
+    });
+  }
+
+  // athena-side SIMULATED stand-ins per mode (what the policy on file holds).
+  // Only reached when the live coverage lane is off (athenaCoverageValue).
+  var INS_DEMO_ATHENA = {
+    'member-update': { primary: { memberId: 'XJT884512903' } },
+    'member-replace': { secondary: { memberId: 'W2049913' } },
+    'replace-cancel': { secondary: { memberId: 'W2049913' } },
+    'member-matched': { secondary: { memberId: 'W2049913' } },
+    'past-termination': { primary: { terminationDate: null } },
+  };
+  function insDemoAthena(rank, field, fallback) {
+    var mode = insDemoMode();
+    var byRank = mode && INS_DEMO_ATHENA[mode] && INS_DEMO_ATHENA[mode][rank];
+    return byRank && Object.prototype.hasOwnProperty.call(byRank, field) ? byRank[field] : fallback;
+  }
+
+  // WHICH athena policy holds each rank (D-218 matches appointments by athena
+  // insurance ID). Starts from the profile; a posted member-ID replace, a
+  // posted create, or an inactivation overrides it for the rest of the
+  // session (reset on patient switch). Appointments are client-simulated in
+  // every mode, so the ids come from the same mock as the appointment
+  // pointers — never mixed with live coverage ids.
+  var INS_POLICY_OVERRIDES = {};
+  var insMockIdSeq = 0;
+  function nextMockInsuranceId() {
+    insMockIdSeq += 1;
+    return 'INS-' + (9000 + insMockIdSeq);
+  }
+  // A rank's display name: FrontRunner's payer, else athena's plan display
+  // name (2026-11-14 — payer name is no longer read from athena).
+  function insurancePolicyName(p, rank) {
+    var ins = (p && p.insurance && p.insurance[rank]) || null;
+    if (ins && ins.payer) return ins.payer;
+    var simPlan = ins ? ins.planName : null;
+    var plan = athenaCoverageValue(rank, simPlan, function (cov) { return cov.planName; });
+    return plan || null;
+  }
+  function athenaPolicyAt(rank) {
+    if (Object.prototype.hasOwnProperty.call(INS_POLICY_OVERRIDES, rank)) return INS_POLICY_OVERRIDES[rank];
+    var ins = currentPatient && currentPatient.insurance && currentPatient.insurance[rank];
+    if (!ins || !ins.payer) return null;
+    return { insuranceId: ins.insuranceId || null, name: insurancePolicyName(currentPatient, rank) };
+  }
+  function athenaPolicyOrder() {
+    return { primary: athenaPolicyAt('primary'), secondary: athenaPolicyAt('secondary') };
+  }
+  function policyOrderText(order) {
+    var a = order.primary && order.primary.name;
+    var b = order.secondary && order.secondary.name;
+    if (a && b) return a + ', then ' + b;
+    return a ? a + ' only' : '—';
+  }
+
+  // UPCOMING appointments (D-217): today's and future, not cancelled. Past
+  // appointments are never offered.
+  function upcomingAppointments() {
+    var today = rtvToday();
+    return sortedAppointments().filter(function (a) {
+      return a.status !== 'Cancelled' && a.date >= today;
+    });
+  }
+  // D-218 match rule: same athena insurance IDs for primary and secondary; a
+  // primary-only appointment with the same primary matches; an appointment
+  // with no insurance selected matches (athena bills it from the patient's
+  // order). Only primary and secondary are compared.
+  function appointmentMatchesOrder(a, order) {
+    var ap = a.primary && a.primary.insuranceId;
+    var as = a.secondary && a.secondary.insuranceId;
+    if (!a.primary) return true;
+    var op = order.primary && order.primary.insuranceId;
+    var os = order.secondary && order.secondary.insuranceId;
+    if (ap !== op) return false;
+    if (!a.secondary) return true;
+    return as === os;
+  }
+  function appointmentsNotMatching(order) {
+    return upcomingAppointments().filter(function (a) { return !appointmentMatchesOrder(a, order); });
+  }
+
+  // CHANGE INSURANCE ORDER from the Insurance modal (merged 2026-11-15). The
+  // header button, the D-212 offer's Review appointments and the D-214 demote
+  // all open the real flow (openChangeInsuranceOrder, from the
+  // change-insurance-order step) with the order and appointments they carry.
+  // Its availability is that flow's own rule (cioUnavailableReason).
+  function changeInsuranceOrderAvailability() {
+    // NextGen: patient-level order needs two or more coverages, no appointments.
+    var ins = (currentPatient && currentPatient.insurance) || {};
+    var n = ['primary', 'secondary', 'tertiary'].filter(function (r) { return ins[r]; }).length;
+    var reason = n < 2 ? 'Only one coverage on file.' : '';
+    return { enabled: !reason, reason: reason };
+  }
+  // What the Insurance modal changed in athena this session (mock reflection),
+  // read by Change insurance order's policy list: the athena insurance IDs it
+  // cancelled (Replace, a member-ID replace, Inactivate policy) and the
+  // policies it created. A demoted policy is neither: its record is unchanged.
+  // Reset on a patient switch with INS_POLICY_OVERRIDES.
+  var INS_POLICIES_GONE = {};
+  var INS_POLICIES_CREATED = [];
+  function insPolicyCancelled(insuranceId) {
+    if (insuranceId) INS_POLICIES_GONE[insuranceId] = true;
+  }
+  function insPolicyCreated(pol) {
+    INS_POLICIES_CREATED.push({
+      insuranceId: pol.insuranceId, payer: pol.name, planName: null,
+      memberId: pol.memberId || null, active: true, lastEligibility: null,
+    });
+  }
+  // A create with "Apply to all future appointments" = Yes: athena moves every
+  // upcoming non-cancelled appointment to the new policy at its rank (C-07
+  // updateappointments). Written to the simulated athena store AND the
+  // panel's working copy, so a later read agrees with what's on screen.
+  function athenaApplyCreatedPolicyToFuture(pid, rank, ptr) {
+    var today = rtvToday();
+    var otherR = rank === 'primary' ? 'secondary' : 'primary';
+    function move(a) {
+      if (a.status === 'Cancelled' || a.date < today) return;
+      a[rank] = cloneJson(ptr);
+      if (a[otherR] && a[otherR].insuranceId === ptr.insuranceId) a[otherR] = null;
+      a.insuranceUnavailable = false;
+      a.insuranceUpdatedDate = today;
+    }
+    athenaApptStore(pid).rows.forEach(move);
+    APPOINTMENTS.forEach(move);
   }
 
   // The EXISTING column is LIVE Orion coverage since 2026-08-15 (Craig: show
@@ -1958,21 +2508,42 @@
   //     so they render without source radios and never count as deltas.
   function buildInsuranceDefs(p, rank) {
     var ins = (p.insurance && p.insurance[rank]) || {};
-    var ph = ins.policyholder || {};
-    var pha = ph.address || {};
     var isPrimary = rank === 'primary';
+    // 2026-11-14 (handoff item 11): when Relationship is Self the policyholder
+    // IS the patient, so FrontRunner's policyholder values come from the
+    // patient record rather than a separately kept copy. (The "Policyholder:
+    // patient" collapse was a visual change, reverted 2026-12-04.)
+    var selfHolder = ins.relationship === 'Self';
+    var ph = selfHolder
+      ? { firstName: p.name && p.name.first, lastName: p.name && p.name.last, dateOfBirth: p.dateOfBirth, sex: p.sex, address: p.address || {} }
+      : (ins.policyholder || {});
+    // Simulated athena stand-in (mock mode only) echoes the same policyholder
+    // FrontRunner shows: under Self, the patient. Mock profiles that copy
+    // another patient's insurance block (the C-31 samples) would otherwise
+    // fake policyholder differences. Live mode reads athena's real values.
+    var phSim = selfHolder ? ph : (ins.policyholder || ph);
+    var pha = ph.address || {};
+    var phaSim = phSim.address || {};
     function exc(sim, getter) { return athenaCoverageValue(rank, sim, getter); }
     // Simulated EXISTING stand-ins (mock mode only) keep the demo's deliberate
     // per-rank mismatches, exactly as the two pre-unification builders had them.
+    // ?ins= demo modes (2026-11-14) override single athena-side values.
     var simPlan = isPrimary ? ins.planName : (ins.planName || '').replace('POS II', 'POS 2');
-    var simGroup = isPrimary ? (ins.groupNumber || '').replace('GRP-', '') : ins.groupNumber;
+    var simGroup = discAthenaSimulated(rank, 'groupNumber', isPrimary ? (ins.groupNumber || '').replace('GRP-', '') : ins.groupNumber);
+    var simMember = discAthenaSimulated(rank, 'memberId', insDemoAthena(rank, 'memberId', ins.memberId));
+    var simRel = insDemoAthena(rank, 'relationship', ins.relationship);
+    var simTerm = insDemoAthena(rank, 'terminationDate', ins.terminationDate);
     return [
       { label: 'Plan name', infoOnly: true, frhc: ins.planName, existing: exc(simPlan, function (cov) { return cov.planName; }) },
       // Display-only like Plan name (Craig, 2026-08-19 round 3): athena derives
       // the type from the package, the PUT cannot change it, and as a choosable
       // row its only possible outcome was "not wired" noise.
       { label: 'Insurance type', infoOnly: true, frhc: ins.insuranceType, existing: exc(ins.insuranceType, function (cov) { return cov.insuranceType; }) },
-      { label: 'Member ID', frhc: ins.memberId, existing: exc(ins.memberId, function (cov) { return cov.memberId; }) },
+      // memberIdRule (D-213, C-06): the row states whether the chosen value
+      // UPDATES this policy or REPLACES it, and a replace is confirmed before
+      // it posts. Only on-file tabs carry the flag — an added policy is a
+      // create, not an ID change.
+      { label: 'Member ID', memberIdRule: true, matchedIds: ins.matchedMemberIds || null, frhc: ins.memberId, existing: exc(simMember, function (cov) { return cov.memberId; }) },
       { label: 'Group number', frhc: ins.groupNumber, existing: exc(simGroup, function (cov) { return cov.groupNumber; }) },
       // The subscriber block below (Relationship + the policyholder rows) is
       // not yet in the FR-152 projection — live mode renders honest '—'s until
@@ -1982,7 +2553,7 @@
       // self that info is needed." They display on every policy — under Self
       // they simply mirror the patient — because conditional rows would break
       // the same-fields symmetry between the tabs.
-      { label: 'Relationship', frhc: ins.relationship, existing: exc(ins.relationship, function (cov) { return cov.relationship; }) },
+      { label: 'Relationship', frhc: ins.relationship, existing: exc(simRel, function (cov) { return cov.relationship; }) },
       // Policyholder name + address: source-backed COMPOSED rows (Craig,
       // 2026-08-20 — better UX than seven granular rows). This does NOT
       // reverse the 2026-08-19 round-6 postability ruling: the chosen side's
@@ -1990,77 +2561,2320 @@
       // policyholder_* write fields), so the value is still "updated in
       // athena via the PUT" — one displayed line, never a string split.
       composedDef('Policyholder name', [
-        { key: 'policyholder_first_name', short: 'First', frhc: ph.firstName, existing: exc(ph.firstName, function (cov) { return cov.policyholderFirstName; }) },
-        { key: 'policyholder_last_name', short: 'Last', frhc: ph.lastName, existing: exc(ph.lastName, function (cov) { return cov.policyholderLastName; }) },
+        { key: 'policyholder_first_name', short: 'First', frhc: ph.firstName, existing: exc(phSim.firstName, function (cov) { return cov.policyholderFirstName; }) },
+        { key: 'policyholder_last_name', short: 'Last', frhc: ph.lastName, existing: exc(phSim.lastName, function (cov) { return cov.policyholderLastName; }) },
       ], function (v) { return [v.policyholder_first_name, v.policyholder_last_name].filter(Boolean).join(' '); }),
-      { label: 'Policyholder DOB', frhc: ph.dateOfBirth, existing: exc(ph.dateOfBirth, function (cov) { return cov.policyholderDob; }) },
-      { label: 'Policyholder sex', frhc: ph.sex, existing: exc(ph.sex, function (cov) { return cov.policyholderGender; }) },
+      { label: 'Policyholder DOB', frhc: ph.dateOfBirth, existing: exc(phSim.dateOfBirth, function (cov) { return cov.policyholderDob; }) },
+      { label: 'Policyholder sex', frhc: ph.sex, existing: exc(phSim.sex, function (cov) { return cov.policyholderGender; }) },
       composedDef('Policyholder address', [
-        { key: 'policyholder_address_line_1', short: 'Address 1', frhc: pha.line1, existing: exc(pha.line1, function (cov) { return cov.policyholderAddressLine1; }) },
-        { key: 'policyholder_address_line_2', short: 'Address 2', frhc: pha.line2, existing: exc(pha.line2, function (cov) { return cov.policyholderAddressLine2; }) },
-        { key: 'policyholder_city', short: 'City', frhc: pha.city, existing: exc(pha.city, function (cov) { return cov.policyholderCity; }) },
-        { key: 'policyholder_state', short: 'State', frhc: pha.state, existing: exc(pha.state, function (cov) { return cov.policyholderState; }) },
-        { key: 'policyholder_zip', short: 'ZIP', frhc: pha.postalCode, existing: exc(pha.postalCode, function (cov) { return cov.policyholderZip; }) },
+        { key: 'policyholder_address_line_1', short: 'Address 1', frhc: pha.line1, existing: exc(phaSim.line1, function (cov) { return cov.policyholderAddressLine1; }) },
+        { key: 'policyholder_address_line_2', short: 'Address 2', frhc: pha.line2, existing: exc(phaSim.line2, function (cov) { return cov.policyholderAddressLine2; }) },
+        { key: 'policyholder_city', short: 'City', frhc: pha.city, existing: exc(phaSim.city, function (cov) { return cov.policyholderCity; }) },
+        { key: 'policyholder_state', short: 'State', frhc: pha.state, existing: exc(phaSim.state, function (cov) { return cov.policyholderState; }) },
+        { key: 'policyholder_zip', short: 'ZIP', frhc: pha.postalCode, existing: exc(phaSim.postalCode, function (cov) { return cov.policyholderZip; }) },
       ], function (v) {
         return composeAddressLine({ line1: v.policyholder_address_line_1, line2: v.policyholder_address_line_2, city: v.policyholder_city, state: v.policyholder_state, postalCode: v.policyholder_zip });
       }),
-      // SSN renders masked last-4 only and stays display-only — the app never
-      // holds a full SSN, and Orion marks subscriber ssn write-only, never
-      // projected, so its athena column is '—' by DESIGN, not by gap.
-      { label: 'Policyholder SSN', infoOnly: true, frhc: ph.ssnLast4 ? '•••-••-' + ph.ssnLast4 : null, existing: exc(ph.ssnLast4 ? '•••-••-' + ph.ssnLast4 : null, function () { return null; }) },
+      // 'Policyholder SSN' REMOVED (C-04, restated D-297 2026-11-19: the
+      // sidecar never reads or shows a policyholder SSN, not even masked).
+      // Re-removed 2026-12-04 (Craig, item 10). D-324 (full SSN) is the
+      // PATIENT's SSN on Demographics — it does not apply here.
       { label: 'Effective date', frhc: ins.effectiveDate, existing: exc(ins.effectiveDate, function (cov) { return cov.effectiveDate; }) },
-      { label: 'Termination date', frhc: ins.terminationDate, existing: exc(ins.terminationDate, function (cov) { return cov.terminationDate; }) },
-      // 'Eligibility reason' DROPPED (same round): it is the SOURCE of the
-      // eligibility status, and the Status row it explained was removed in the
-      // 2026-08-19 review — reason-without-status is trivia here; the
-      // eligibility story lives on the Member Eligibility card and RTV.
-      { label: 'Last verified', infoOnly: true, frhc: null, existing: exc(null, function (cov) { return cov.lastVerifiedDate; }) },
+      { label: 'Termination date', frhc: ins.terminationDate, existing: exc(simTerm, function (cov) { return cov.terminationDate; }) },
+      // 'Eligibility reason' DROPPED (2026-08-19 round 3): it is the SOURCE of
+      // the eligibility status, and the Status row it explained was removed.
+      // (2026-12-04 visual revert: label back to 'Last verified'; C-04 asks
+      // for "athena last checked" — open item.)
+      // "Eligibility checked" (Craig, 2026-12-04, item 11): each column shows
+      // ITS OWN system's last eligibility check for this policy — FrontRunner's
+      // check date in the FrontRunner column, athena's last-checked date in
+      // the athena column. Display-only and never highlighted (the two dates
+      // nearly always differ, and that is not a difference to post). C-04's
+      // guardrail holds: athena's date sits only in athena's column and never
+      // stands in for FrontRunner's result. (FrontRunner's date is per patient
+      // in the prototype; per policy in production.)
+      { label: 'Eligibility checked', infoOnly: true, frhc: checkStamp('eligibility') || null, existing: exc(ins.athenaLastChecked ? fmtRunDate(ins.athenaLastChecked) : null, function (cov) { return /^\d{4}-\d{2}-\d{2}$/.test(cov.lastVerifiedDate || '') ? fmtRunDate(cov.lastVerifiedDate) : cov.lastVerifiedDate; }) },
     ];
   }
 
-  // Demographic-only fields (identity attributes). The merged Demographic Data
-  // modal concatenates these with buildContactDefs to show contact rows below.
-  function buildDemographicOnlyDefs(p) {
-    function ex(sim, getter) { return athenaExistingValue(sim, getter); }
-    return [
-      // Composed, source-backed (Craig, 2026-08-20) — same row the full Post
-      // Data modal renders, so the scoped Demographics modal posts name parts
-      // identically.
-      composedNameDef(ex, p),
-      { label: 'Preferred name', frhc: p.name.preferred, existing: ex(p.name.preferred, function (ath) { return ath.name && ath.name.preferred; }) },
-      { label: 'Date of birth', frhc: p.dateOfBirth, existing: ex(p.dateOfBirth, function (ath) { return ath.dateOfBirth; }) },
-      { label: 'Sex', frhc: p.sex, existing: ex(p.sex, function (ath) { return ath.sex; }) },
-      // Gender identity / Pronouns / Preferred language rows REMOVED 2026-08-19
-      // (Craig's demographics field-set review): no insurance-discovery or
-      // eligibility role. Marital status / Race / Ethnicity ruled KEEP for now.
-      { label: 'Marital status', frhc: p.maritalStatus, existing: ex(p.maritalStatus, function (ath) { return ath.maritalStatus; }) },
-      { label: 'Race', frhc: p.race, existing: ex(p.race, function (ath) { return ath.race; }) },
-      { label: 'Ethnicity', frhc: p.ethnicity, existing: ex('Hispanic', function (ath) { return ath.ethnicity; }) },
-      { label: 'SSN', frhc: p.ssnLast4 ? '•••-••-' + p.ssnLast4 : null, existing: ex(p.ssnLast4 ? '•••-••-' + p.ssnLast4 : null, function (ath) { return ath.ssnLast4 ? '•••-••-' + ath.ssnLast4 : null; }) },
-      // Employer ADDED 2026-08-19 (Craig's field-set review) — see the note on
-      // the buildDemographicDefs copy of this row.
-      { label: 'Employer', frhc: p.employer && p.employer.name, existing: ex(p.employer && p.employer.name, function (ath) { return ath.employer && ath.employer.name; }) },
-    ];
+  // ---- Item 5 (Craig, 2026-12-04): athena's policy note -------------------
+  // Read-only (C-06, handoff item 9) — FrontRunner findings notes are
+  // appended by the posting flow, never typed here. Placed where it was
+  // (under the comparison rows, above the tab's Post), in the RULED words
+  // ("Notes" / "No notes in athena"), as one quiet muted line. In live mode
+  // the FR-152 coverage read carries no note, so it says so rather than
+  // claiming there is none.
+  function athenaPolicyNote(p, rank) {
+    if (currentAthenaCoverageMeta.source === 'orion' || currentAthenaCoverageMeta.source === 'unavailable') {
+      return { unavailable: true };
+    }
+    var ins = (p.insurance && p.insurance[rank]) || {};
+    return { text: ins.policyNote || null };
+  }
+  function buildPolicyNoteLine(note) {
+    var line = el('div', 'ins-policy-note');
+    line.setAttribute('data-has-note', note.text ? '1' : '0');
+    css(line, { marginTop: '12px', fontSize: '12px', color: THEME.slate500, lineHeight: '1.45', overflowWrap: 'break-word', whiteSpace: 'pre-wrap' });
+    var lab = el('span', 'ins-policy-note-label', 'Notes: ');
+    css(lab, { fontWeight: '700' });
+    line.appendChild(lab);
+    line.appendChild(el('span', 'ins-policy-note-text', note.unavailable
+      ? 'NextGen’s policy note isn’t in the live coverage read yet'
+      : (note.text || 'No notes in NextGen')));
+    return line;
   }
 
-  // Contact fields (phone, email, preferred method, address, emergency contact)
-  // — appended below the demographic fields in the merged Demographic Data modal.
-  function buildContactDefs(p) {
+  // ---- Item 4 (Craig, 2026-12-04): Case policies tab ----------------------
+  // Read-only (C-04, handoff item 8). Its own tab — a section under the
+  // Secondary tab's Post button read as part of what that button posts —
+  // labelled with a count so staff know whether to open it, and laid out one
+  // line per policy: type, carrier, claim number (auto / workers' comp) or
+  // member ID (the rest) in ONE column, effective and termination dates, and
+  // the note as a muted line under its policy when there is one. Ruled empty
+  // state at zero. The live coverage read doesn't carry case policies yet.
+  function casePoliciesLive() {
+    return currentAthenaCoverageMeta.source === 'orion' || currentAthenaCoverageMeta.source === 'unavailable';
+  }
+  function buildCasePoliciesTabDef(p) {
+    var list = Array.isArray(p.casePolicies) ? p.casePolicies : [];
+    return {
+      key: 'case-policies',
+      label: casePoliciesLive() ? 'Case policies' : 'Case policies (' + list.length + ')',
+      render: function (panel) {
+        if (casePoliciesLive()) {
+          var na = el('div', 'case-policies-empty', 'Case policies aren’t in NextGen’s live coverage read yet.');
+          css(na, { fontSize: '12px', fontStyle: 'italic', color: THEME.slate500 });
+          panel.appendChild(na);
+          return;
+        }
+        var intro = el('div', null, 'Read-only · kept in NextGen, not posted from here');
+        css(intro, { fontSize: '12px', color: THEME.slate500, marginBottom: '10px' });
+        panel.appendChild(intro);
+        if (!list.length) {
+          var empty = el('div', 'case-policies-empty', 'No case policies on file in NextGen.');
+          css(empty, { fontSize: '13px', fontWeight: '600', color: THEME.slate900 });
+          panel.appendChild(empty);
+          return;
+        }
+        var cols = '70px minmax(0, 1.6fr) minmax(0, 1.2fr) 78px 78px';
+        var head = el('div', 'case-policy-head');
+        css(head, { display: 'grid', gridTemplateColumns: cols, gap: '8px', padding: '0 0 6px', borderBottom: '1px solid ' + THEME.border });
+        ['Type', 'Carrier', 'Claim / member ID', 'Effective', 'Terminates'].forEach(function (h) {
+          var c = el('div', null, h);
+          css(c, { fontSize: '12px', fontWeight: '700', color: THEME.slate500, minWidth: '0' });
+          head.appendChild(c);
+        });
+        panel.appendChild(head);
+        list.forEach(function (cp) {
+          var item = el('div', 'case-policy');
+          item.setAttribute('data-case-type', cp.casePolicyTypeName || '');
+          css(item, { padding: '8px 0', borderBottom: '1px solid ' + THEME.borderSoft });
+          var row = el('div', 'case-policy-row');
+          css(row, { display: 'grid', gridTemplateColumns: cols, gap: '8px', fontSize: '12px', color: THEME.slate900 });
+          var byClaim = casePolicyComparesClaimNumber(cp.casePolicyTypeName);
+          var idVal = byClaim ? cp.claimNumber : cp.memberId;
+          [
+            ['Type', cp.casePolicyTypeName],
+            ['Carrier', cp.carrier],
+            [byClaim ? 'Claim number' : 'Member ID', idVal],
+            ['Effective date', cp.effectiveDate ? fmtRunDate(cp.effectiveDate) : null],
+            ['Termination date', cp.terminationDate ? fmtRunDate(cp.terminationDate) : null],
+          ].forEach(function (pair) {
+            var c = el('div', null, pair[1] == null || pair[1] === '' ? '—' : String(pair[1]));
+            c.setAttribute('data-field', pair[0]);
+            css(c, { minWidth: '0', overflowWrap: 'break-word' });
+            row.appendChild(c);
+          });
+          item.appendChild(row);
+          if (cp.policyNote) {
+            var note = el('div', 'case-policy-note', 'Note: ' + cp.policyNote);
+            css(note, { fontSize: '12px', color: THEME.slate500, marginTop: '4px', paddingLeft: '78px', overflowWrap: 'break-word' });
+            item.appendChild(note);
+          }
+          panel.appendChild(item);
+        });
+      },
+    };
+  }
+
+
+  // ===========================================================================
+  // M2 Demographics — the Demographic tab (PROTOTYPE UX; rebuilt 2026-12-05).
+  // ---------------------------------------------------------------------------
+  // Spec: docs/HANDOFF-M2-demographics-rebuild-2026-12-04.md (where and how)
+  // and docs/M2-demographics-ui-requirements-2026-12-04.md (rows, states,
+  // copy — it wins on any conflict). Stories 2a, 2b, 2b-2, 2b-3, 2e, 2f, 2g,
+  // 2h, 2i; contract C-31; rulings D-135 to D-169, D-190 to D-226, D-324,
+  // D-332, D-339 to D-370 (decision log PM-7).
+  //
+  // ONE definition (m2DemographicTabDef) renders the Demographic tab in BOTH
+  // entry points: the Demographics card's "Demographic Data" modal and the
+  // full Post Data modal. It sits inside today's Post Data shell (header, tab
+  // strip, footer, focus trap) and keeps the comparison look (label column,
+  // FrontRunner and athena columns, cmp-diff-bar, amber highlight). Like the
+  // insurance tabs, each editable row has FrontRunner, athena and Custom
+  // radios, with Select all under the FrontRunner and athena headings, drawn
+  // by the shared cmp* helpers (D-364). Custom takes a typed value with a
+  // format check (D-368) or a pick from athena's own list (D-365, superseding
+  // the Include tick of D-195). A differing row starts on FrontRunner and a
+  // matching row on athena (D-367). The tab posts through its own review step
+  // from the modal footer ("Post N changes", D-77), so the full modal's
+  // footer Submit no longer carries demographic rows.
+  //
+  // Data sources, all honest:
+  //   - c31 scenario patients (?patientId=c31-…, lib/c31-demographics-mock.js):
+  //     athena values, record state and posting outcome are MOCK (the
+  //     envelope's `c31` block); posting is simulated. Nothing is sent.
+  //   - every other patient: athena values from the live Orion read when the
+  //     lane is up, honest '—' when it failed, or the legacy simulated
+  //     stand-ins when it isn't configured. Record state has no source yet,
+  //     so Post is disabled with "Posting to athena isn't available yet."
+  //     (D-147, D-153) unless the sample-data toggle ?c31Posting=on is set;
+  //     then the EXISTING live lane posts (POST /api/patient/demographics;
+  //     a 409 falls back to a simulated post, as before).
+  // ===========================================================================
+
+  // Copy of record (checklist; straight apostrophes, "…" and "—" as written).
+  var M2_COPY = {
+    loading: 'Loading demographics…',
+    stillLoading: 'Still loading demographics…',
+    unavailable: 'Demographics unavailable — retry',
+    noAccess: "You don't have access to Demographics for this client. Contact your practice admin.",
+    notInFrontRunner: "This patient isn't in FrontRunner yet — no checks can run.",
+    noAthenaVersion: "This patient isn't available in NextGen for this client.",
+    deleted: 'Deleted in NextGen — posting is off for this patient.',
+    merged: 'This NextGen patient was merged into another record — posting is off.',
+    deceased: function (d) { return 'Deceased in NextGen (date of death ' + d + ').'; },
+    inactive: 'Inactive in NextGen.',
+    restricted: 'Restricted record in NextGen.',
+    testPatient: 'Test patient in NextGen.',
+    inactiveConfirm: 'This patient is inactive in NextGen. Post anyway?',
+    role: "Your role doesn't allow this — ask your practice administrator.",
+    notAvailable: "Posting to NextGen isn't available yet.",
+    frUnavailable: 'FrontRunner values unavailable — retry',
+    noChanges: 'No changes to post',
+    fixFields: 'Fix the highlighted fields',
+    pickPhone: 'Pick a guarantor phone.', // D-369 (amends D-354)
+    diffSummary: function (n) { return n + (n === 1 ? ' field differs' : ' fields differ') + ' from NextGen'; },
+    noDiffs: 'No differences — NextGen matches FrontRunner',
+    showOnly: 'Show only differences',
+    review: 'Review changes',
+    readOnly: 'Read-only',
+    include: 'Include',
+    cancel: 'Cancel',
+    confirm: 'Confirm',
+    close: 'Close',
+    retry: 'Retry',
+    retrying: 'Retrying…',
+    saving: 'Saving to NextGen…',
+    unconfirmed: "NextGen didn't confirm — checking what was saved",
+    saved: 'Saved to NextGen',
+    notSaved: "NextGen didn't save this change",
+    lastPostSaved: 'Last post: saved to NextGen',
+    unreachable: "Couldn't reach NextGen — nothing was saved",
+    refused: "NextGen didn't accept this post — nothing was saved.",
+    conflictHead: 'NextGen changed since you opened Demographics. Nothing was saved — choose for each field, then confirm again.',
+    athenaNowHas: function (v) { return 'NextGen now has ' + v; },
+    postMine: 'Post mine',
+    keepAthena: "Keep NextGen's",
+    selfNote: "Only the relationship changes. NextGen's other guarantor details stay as they are.",
+    sameAsPatient: 'Same as patient',
+    self: 'Self',
+    noAthenaValue: "Can't post: NextGen has no matching value",
+    unknownNote: "Unknown isn't posted to NextGen",
+    postN: function (n) { return 'Post ' + n + (n === 1 ? ' change' : ' changes'); },
+    asOf: function (c31Date) { return 'as of ' + c31Date; },
+  };
+
+  // Row key -> orionPatientDemographicsUpdate input key (the EXISTING live
+  // write, used only for non-scenario patients). Name and Address post their
+  // granular parts instead (source-backed composed rows, 2026-08-20).
+  // Preferred name REMOVED 2026-12-05 (D-135). SSN, race, ethnicity and the
+  // guarantor have no live write yet. Keep in lockstep with
+  // ORION_WRITABLE_DEMOGRAPHIC_FIELDS in server.js.
+  var DEMOGRAPHIC_POST_FIELD_KEYS = {
+    'Date of birth': 'date_of_birth',
+    'Sex': 'gender',
+    'Mobile phone': 'mobile_phone',
+    'Home phone': 'home_phone',
+    'Email': 'email',
+  };
+
+  // ---- Race and ethnicity vocabularies (2h) --------------------------------
+  // FrontRunner holds UDS CATEGORY names; athena holds CDC codes, often more
+  // detailed. Matching is by broad category (D-152). athena code -> [athena
+  // label, UDS category]. A code missing here has no known category: it shows
+  // as its raw code (2h) and never matches. PROTOTYPE ONLY: the detailed
+  // codes and 'UNK'; the real FrontRunner-to-athena map is FR-1791.
+  var M2_RACE_CODES = {
+    '2028-9': ['Asian', 'Asian'],
+    '2029-7': ['Asian Indian', 'Asian'],
+    '2034-7': ['Chinese', 'Asian'],
+    '2036-2': ['Filipino', 'Asian'],
+    '2039-6': ['Japanese', 'Asian'],
+    '2079-2': ['Native Hawaiian', 'Native Hawaiian'],
+    '2500-7': ['Other Pacific Islander', 'Other Pacific Islander'],
+    '2086-7': ['Guamanian or Chamorro', 'Other Pacific Islander'],
+    '2080-0': ['Samoan', 'Other Pacific Islander'],
+    '2054-5': ['Black or African American', 'Black/African American'],
+    '2058-6': ['African American', 'Black/African American'],
+    '2060-2': ['African', 'Black/African American'],
+    '1002-5': ['American Indian or Alaska Native', 'American Indian/Alaska Native'],
+    '2106-3': ['White', 'White'],
+    '2108-9': ['European', 'White'],
+    '2118-8': ['Middle Eastern or North African', 'White'],
+    // A FrontRunner "declined" posts as athena's value `declined` (D-160, D-163).
+    'declined': ['declined', 'Declined'],
+    'UNK': ['Unknown', 'Unknown'],
+  };
+  var M2_RACE_BASE = {
+    'Asian': '2028-9', 'Native Hawaiian': '2079-2', 'Other Pacific Islander': '2500-7',
+    'Black/African American': '2054-5', 'American Indian/Alaska Native': '1002-5', 'White': '2106-3',
+    'Declined': 'declined', 'Unknown': 'UNK',
+  };
+  var M2_ETH_CODES = {
+    '2135-2': ['Hispanic or Latino', 'Hispanic or Latino/a'],
+    '2148-5': ['Mexican', 'Hispanic or Latino/a'],
+    '2180-8': ['Puerto Rican', 'Hispanic or Latino/a'],
+    '2182-4': ['Cuban', 'Hispanic or Latino/a'],
+    '2186-5': ['Not Hispanic or Latino', 'Non-Hispanic or Latino/a'],
+    'declined': ['declined', 'Declined'],
+    'UNK': ['Unknown', 'Unknown'],
+  };
+  var M2_ETH_BASE = {
+    'Hispanic or Latino/a': '2135-2', 'Non-Hispanic or Latino/a': '2186-5', 'Declined': 'declined', 'Unknown': 'UNK',
+  };
+  // FrontRunner's UDS names for a declined answer share one category.
+  function m2FrCategory(v) {
+    return /^Unreported\/Chose not to disclose/.test(String(v || '')) ? 'Declined' : v;
+  }
+  // athena's guarantor relationship values. PROTOTYPE ONLY, not checked
+  // against athena (the real list comes with the Orion guarantor ask). A
+  // FrontRunner relationship outside it can't post (D-165).
+  var M2_ATHENA_GUARANTOR_RELATIONSHIPS = ['Self', 'Spouse', 'Child', 'Mother', 'Father', 'Grandparent',
+    'Grandchild', 'Nephew or Niece', 'Foster Child', 'Ward', 'Stepson or Stepdaughter', 'Employee',
+    'Significant Other', 'Life Partner', 'Emancipated Minor', 'Other', 'Unknown'];
+
+  function m2Category(table, item) {
+    if (!item) return null;
+    if (item.code && table[item.code]) return table[item.code][1];
+    var label = String(item.label || '').trim().toLowerCase();
+    if (!label) return null;
+    var hit = null;
+    Object.keys(table).forEach(function (code) {
+      if (hit) return;
+      if (table[code][0].toLowerCase() === label || table[code][1].toLowerCase() === label) hit = table[code][1];
+    });
+    return hit;
+  }
+  // athena code with no label: the raw code as returned (2h).
+  function m2ItemLabel(item) { return item ? (item.label || item.code || null) : null; }
+  function m2BaseItem(table, base, category) {
+    var code = base[category];
+    return code ? { code: code, label: table[code][0] } : { code: null, label: category };
+  }
+
+  // ---- Small helpers ---------------------------------------------------------
+  function m2Clone(v) { return v == null ? v : JSON.parse(JSON.stringify(v)); }
+  function m2Blank(v) { return v == null || String(v).trim() === '' || String(v).trim() === '—'; }
+  function m2Text(v) { return m2Blank(v) ? '—' : String(v); }
+  function m2Norm(v) { return m2Blank(v) ? '' : String(v).trim().replace(/\s+/g, ' ').toLowerCase(); }
+  function m2Digits(v) {
+    var d = String(v || '').replace(/\D/g, '');
+    if (d.length === 11 && d.charAt(0) === '1') d = d.slice(1);
+    return d;
+  }
+  // MM/DD/YYYY from YYYY-MM-DD (other shapes pass through).
+  function m2Date(iso) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || ''));
+    return m ? m[2] + '/' + m[3] + '/' + m[1] : (iso == null ? null : String(iso));
+  }
+  function m2SsnMask(last4) { return m2Blank(last4) ? null : '•••-••-' + last4; }
+  function m2Last4(ssn) { var d = String(ssn || '').replace(/\D/g, ''); return d ? d.slice(-4) : null; }
+  function m2AddrEqual(a, b) {
+    if (!a || !b) return false;
+    return ['line1', 'line2', 'city', 'state', 'postalCode'].every(function (k) { return m2Norm(a[k]) === m2Norm(b[k]); });
+  }
+  function m2SexEqual(a, b) {
+    var syn = { f: 'female', m: 'male' };
+    var x = m2Norm(a); var y = m2Norm(b);
+    return (syn[x] || x) === (syn[y] || y);
+  }
+  function m2PersonName(g) {
+    return g ? [g.firstName, g.middleName, g.lastName, g.suffix].filter(function (v) { return !m2Blank(v); }).join(' ') : '';
+  }
+  // Address on ONE line, as the mock writes it: "100 Prototype Way, Austin, TX 78701".
+  function m2AddrLine(a) {
+    if (!a) return null;
+    var cityState = [a.city, a.state].filter(function (v) { return !m2Blank(v); }).join(', ');
+    var tail = [cityState, a.postalCode].filter(function (v) { return !m2Blank(v); }).join(' ');
+    var line = [a.line1, a.line2, tail].filter(function (v) { return !m2Blank(v); }).join(', ');
+    return line || null;
+  }
+  // D-148 interim (?ssn=last4): athena's column shows only the last 4 until
+  // FR-212 delivers athena's full SSN. The live Orion read carries only the
+  // last 4 today, so it is interim whatever the switch says.
+  function m2SsnLast4Mode(ath) {
+    var flag = false;
+    try { flag = new URLSearchParams(window.location.search).get('ssn') === 'last4'; } catch (e) { /* no-op */ }
+    return flag || !ath || m2Blank(ath.ssn);
+  }
+  function m2PostingToggleOn() {
+    try { return new URLSearchParams(window.location.search).get('c31Posting') !== 'off'; /* NextGen prototype: simulated posting on */ } catch (e) { return false; }
+  }
+
+  // D-83: each full-SSN display is recorded in the audit trail. MOCK audit:
+  // kept in memory only (exposed for the harness). An entry never carries
+  // the SSN itself.
+  var M2_SSN_AUDIT = [];
+  window.__athenaEmbedSsnAudit = M2_SSN_AUDIT;
+  function m2AuditSsn(patientId, screen) {
+    M2_SSN_AUDIT.push({ event: 'ssn_full_display', screen: screen, patientId: patientId, at: new Date().toISOString() });
+  }
+
+  // D-53 (2b-3): a confirmed post that is still running when staff switch
+  // patients finishes, and its outcome shows the next time that patient's
+  // Demographics opens. This store stands in for what athena holds, so it is
+  // NOT cleared on a patient switch (only by a page reload):
+  // patientId -> { applied: [{ key, writes }], lastPost }.
+  var M2_POST_RESULTS = {};
+  function m2PostStore(id) {
+    if (!M2_POST_RESULTS[id]) M2_POST_RESULTS[id] = { applied: [], lastPost: null };
+    return M2_POST_RESULTS[id];
+  }
+
+  // ---- athena record (the athena column) -------------------------------------
+  function m2SimulatedAthena(p) {
+    var n = p.name || {};
     var c = p.contact || {};
-    var emergency = composeEmergencyLine(p.emergencyContact);
-    function ex(sim, getter) { return athenaExistingValue(sim, getter); }
+    var a = p.address || {};
+    var uds = p.uds;
+    var g = p.guarantor;
+    return {
+      // Legacy demo mismatches kept: middle initial, Lane→Ln, phone format.
+      name: { first: n.first, middle: 'M', last: n.last },
+      dateOfBirth: p.dateOfBirth,
+      sex: p.sex,
+      ssn: p.ssn || null,
+      ssnLast4: p.ssnLast4,
+      race: uds && uds.race ? uds.race.map(function (cat) { return m2BaseItem(M2_RACE_CODES, M2_RACE_BASE, cat); }) : [],
+      // A detailed value inside FrontRunner's category (2h: not a difference).
+      ethnicity: uds && uds.ethnicity === 'Hispanic or Latino/a'
+        ? { code: '2148-5', label: 'Mexican' }
+        : (uds && uds.ethnicity ? m2BaseItem(M2_ETH_CODES, M2_ETH_BASE, uds.ethnicity) : null),
+      veteranStatus: null,
+      address: { line1: (a.line1 || '').replace('Lane', 'Ln'), line2: a.line2, city: a.city, state: a.state, postalCode: a.postalCode, country: a.country },
+      contact: {
+        homePhone: c.homePhone,
+        mobilePhone: (c.mobilePhone || '').replace(/[()]/g, '').replace(/\s+/g, '-'),
+        workPhone: c.workPhone,
+        email: c.email,
+      },
+      employer: m2Clone(p.employer),
+      guarantor: g && g.self
+        ? { firstName: n.first, middleName: n.middle, lastName: n.last, suffix: null, dateOfBirth: p.dateOfBirth,
+            relationship: 'Self', sameAsPatient: true, address: null, phone: c.homePhone, email: c.email }
+        : (g ? { firstName: g.firstName, middleName: g.middleName, lastName: g.lastName, suffix: g.suffix,
+            dateOfBirth: g.dateOfBirth, relationship: g.relationship, sameAsPatient: g.sameAsPatient,
+            address: m2Clone(g.address), phone: g.phones && g.phones.home, email: g.email } : null),
+    };
+  }
+  // The live Orion projection carries no guarantor, employer, work phone,
+  // country or veteran status (D-340: "—"), the SSN's last 4 only (FR-212),
+  // and race/ethnicity as display labels.
+  function m2AthenaFromOrion(a) {
+    var n = a.name || {};
+    var c = a.contact || {};
+    return {
+      name: { first: n.first, middle: n.middle, last: n.last },
+      dateOfBirth: a.dateOfBirth,
+      sex: a.sex,
+      ssn: null,
+      ssnLast4: a.ssnLast4,
+      race: a.race ? String(a.race).split(/\s*,\s*/).map(function (l) { return { code: null, label: l }; }) : [],
+      ethnicity: a.ethnicity ? { code: null, label: a.ethnicity } : null,
+      veteranStatus: null,
+      address: a.address ? m2Clone(a.address) : null,
+      contact: { homePhone: c.homePhone, mobilePhone: c.mobilePhone, workPhone: null, email: c.email },
+      employer: null,
+      guarantor: null,
+      guarantorNotRead: true,
+    };
+  }
+  function m2SetPath(obj, path, value) {
+    var parts = path.split('.');
+    var o = obj;
+    for (var i = 0; i < parts.length - 1; i++) {
+      if (!o[parts[i]] || typeof o[parts[i]] !== 'object') o[parts[i]] = {};
+      o = o[parts[i]];
+    }
+    o[parts[parts.length - 1]] = m2Clone(value);
+  }
+  function m2AthenaRecord(p, c31, st) {
+    var rec;
+    if (c31) rec = m2Clone(c31.athena);
+    else if (currentAthenaDemographicsMeta.source === 'orion' && currentAthenaDemographics) rec = m2AthenaFromOrion(currentAthenaDemographics);
+    else if (currentAthenaDemographicsMeta.source === 'unavailable') rec = null;
+    else rec = m2SimulatedAthena(p);
+    if (!rec) return null;
+    // What athena now holds: changes seen on a re-read, then this patient's posts.
+    st.external.concat(m2PostStore(p.id).applied).forEach(function (w) {
+      w.writes.forEach(function (pw) { m2SetPath(rec, pw.path, pw.value); });
+    });
+    return rec;
+  }
+
+  // D-168: the client's athenahealth Postback configuration. A listed field
+  // switched off is HIDDEN; everything else always shows. Until the
+  // configuration works for the client, every listed field shows. Name can't
+  // be switched off for a client (decided 2026-11-14).
+  var M2_POSTBACK_LISTED = { dob: true, sex: true, ssn: false /* NextGen: D-429 */, address: true, homePhone: true, mobilePhone: true };
+  function m2Postback(c31, st) {
+    var pb = (c31 && c31.postback) || { status: 'not-configured', on: null };
+    if (pb.status === 'unreadable' && !st.recovered) return { unreadable: true };
+    if (pb.status !== 'working' || !pb.on) return { on: function () { return true; } };
+    return { on: function (key) { return !M2_POSTBACK_LISTED[key] || pb.on[key] !== false; } };
+  }
+  function m2RecordState(c31, st) {
+    if (c31) {
+      // athena's read failed, or record state missing from the read (D-158):
+      // the "Demographics unavailable — retry" panel.
+      if ((c31.recordStateMissing || c31.athenaReadFails) && !st.recovered) return { missing: true };
+      return c31.recordState || { available: false };
+    }
+    return m2PostingToggleOn() ? { available: true } : { available: false };
+  }
+
+  // ---- Row model --------------------------------------------------------------
+  // Row: { key, section, label, reviewLabel, fr (string | string[]), ath,
+  // readOnly, differs, includable, defaultInclude, blockedReason, unknown,
+  // self, mono, phoneChoices, newDisplay(choice), writes(choice), wire(choice) }.
+  var M2_SECTIONS = [
+    // D-366: the first two headings read "Patient" and "Patient contact".
+    { key: 'identity', label: 'Patient' },
+    { key: 'contact', label: 'Patient contact' },
+    { key: 'guarantor', label: 'Guarantor' },
+    { key: 'employer', label: 'Employer' },
+  ];
+  function m2ReadOnly(key, section, label, fr, ath, reviewLabel) {
+    return { key: key, section: section, label: label, reviewLabel: reviewLabel || label, readOnly: true,
+      fr: m2Text(fr), ath: m2Text(ath), differs: false, includable: false };
+  }
+  function m2Scalar(key, section, label, fr, ath, opts) {
+    opts = opts || {};
+    var same = opts.equal ? opts.equal(fr, ath) : m2Norm(fr) === m2Norm(ath);
+    // A row where FrontRunner has no value shows "—" and can't be included (2b).
+    var differs = !m2Blank(fr) && !same;
+    var show = opts.display || function (v) { return v; };
+    return {
+      key: key, section: section, label: label, reviewLabel: opts.reviewLabel || label,
+      fr: m2Text(show(fr)), ath: m2Text(show(ath)),
+      differs: differs, includable: differs, defaultInclude: differs,
+      newDisplay: function () { return m2Text(show(fr)); },
+      writes: function () { return [{ path: opts.path, value: fr }]; },
+      wire: function () {
+        var k = DEMOGRAPHIC_POST_FIELD_KEYS[label];
+        if (!k) return null;
+        var o = {}; o[k] = fr; return o;
+      },
+    };
+  }
+  function m2NotSupplied(c31, key) {
+    return !!(c31 && Array.isArray(c31.athenaNotSupplied) && c31.athenaNotSupplied.indexOf(key) !== -1);
+  }
+
+  function m2IdentityRows(p, ath) {
+    var rows = [];
+    function ex(sim, getter) { return ath ? getter(ath) : null; }
+    // Full name — composed, granular parts on the wire (2026-08-20 ruling).
+    var nameDef = composedNameDef(ex, p);
+    var nameDiff = !m2Blank(nameDef.frhc) && m2Norm(nameDef.frhc) !== m2Norm(nameDef.existing);
+    rows.push({
+      key: 'name', section: 'identity', label: 'Full name', reviewLabel: 'Full name',
+      fr: m2Text(nameDef.frhc), ath: m2Text(nameDef.existing),
+      differs: nameDiff, includable: nameDiff, defaultInclude: nameDiff,
+      newDisplay: function () { return m2Text(nameDef.frhc); },
+      writes: function () {
+        return [{ path: 'name.first', value: p.name.first }, { path: 'name.middle', value: p.name.middle }, { path: 'name.last', value: p.name.last }];
+      },
+      wire: function () { return m2Clone(nameDef.frhcParts); },
+    });
+    rows.push(m2Scalar('dob', 'identity', 'Date of birth', p.dateOfBirth, ath && ath.dateOfBirth, { path: 'dateOfBirth', display: m2Date }));
+    rows.push(m2Scalar('sex', 'identity', 'Sex', p.sex, ath && ath.sex, { path: 'sex', equal: m2SexEqual }));
+
+    // SSN (D-81, D-324): the full SSN in both columns, compared in full.
+    // D-148 interim (?ssn=last4, or no full SSN from athena): athena's column
+    // shows "•••-••-" + last 4 and the row is changed only when the last 4
+    // differ — but staff can still include it.
+    var frFull = p.ssn || null;
+    var last4Mode = m2SsnLast4Mode(ath);
+    var athFull = ath && ath.ssn;
+    var athLast4 = ath && (ath.ssnLast4 || m2Last4(ath.ssn));
+    var frLast4 = frFull ? m2Last4(frFull) : p.ssnLast4;
+    var ssnDiff = last4Mode
+      ? !m2Blank(frLast4) && String(frLast4) !== String(athLast4 || '')
+      : !m2Blank(frFull) && m2Digits(frFull) !== m2Digits(athFull);
+    rows.push({
+      key: 'ssn', section: 'identity', label: 'SSN', reviewLabel: 'SSN', mono: true,
+      // NextGen: SSN is masked, display-only (SC-DAT-01).
+      fr: m2Text(m2SsnMask(frLast4 || p.ssnLast4)),
+      ath: m2Text(m2SsnMask(athLast4)),
+      fullSsn: false,
+      // A matching SSN can still be included only in the interim last-4 mode
+      // (2b.6, D-148); in full mode it is like any other matching row (mock 1).
+      differs: ssnDiff, includable: false /* NextGen: SSN is never posted (D-429) */, defaultInclude: false,
+      // D-148 interim: FrontRunner's full SSN posts when chosen even when the last 4 match.
+      frPostsWhenChosen: last4Mode,
+      newDisplay: function () { return m2Text(frFull); },
+      writes: function () { return [{ path: 'ssn', value: frFull }, { path: 'ssnLast4', value: frLast4 }]; },
+      wire: function () { return null; },
+    });
+
+    // Race (2h): UDS categories; broad-category match; athena's detail kept
+    // for shared categories on post (D-160). Several races, one per line.
+    var hasUds = p.clientHasUds !== false && p.uds;
+    var frRace = hasUds && p.uds.race && p.uds.race.length ? p.uds.race.slice() : null;
+    var athRace = ath && ath.race ? ath.race : [];
+    var athRaceLines = athRace.length ? athRace.map(m2ItemLabel) : null;
+    var raceRow = { key: 'race', section: 'identity', label: 'Race', reviewLabel: 'Race',
+      fr: frRace ? frRace.slice() : '—', ath: athRaceLines || '—', differs: false, includable: false };
+    if (frRace) {
+      var frCatList = frRace.map(m2FrCategory);
+      var frCats = frCatList.slice().sort().join('|');
+      var athCatsArr = athRace.map(function (it) { return m2Category(M2_RACE_CODES, it) || ('code:' + it.code); }).sort();
+      var athCats = athCatsArr.filter(function (v, i) { return athCatsArr.indexOf(v) === i; }).join('|');
+      var raceNew = [];
+      frCatList.forEach(function (cat) {
+        var kept = athRace.filter(function (it) { return m2Category(M2_RACE_CODES, it) === cat; });
+        if (kept.length) kept.forEach(function (it) { raceNew.push(m2Clone(it)); });
+        else raceNew.push(m2BaseItem(M2_RACE_CODES, M2_RACE_BASE, cat));
+      });
+      var unknown = frRace.indexOf('Unknown') !== -1;
+      var unmapped = frCatList.some(function (c) { return !M2_RACE_BASE[c]; });
+      var raceDiff = !!ath && frCats !== athCats && !unknown && !unmapped;
+      raceRow.unknown = unknown;
+      raceRow.blockedReason = unmapped ? M2_COPY.noAthenaValue : null;
+      raceRow.differs = raceDiff;
+      raceRow.includable = raceDiff;
+      raceRow.defaultInclude = raceDiff;
+      raceRow.newDisplay = function () { return raceNew.map(m2ItemLabel); };
+      raceRow.writes = function () { return [{ path: 'race', value: raceNew }]; };
+      raceRow.wire = function () { return null; };
+    }
+    rows.push(raceRow);
+
+    var frEth = hasUds && p.uds.ethnicity ? p.uds.ethnicity : null;
+    var athEth = ath && ath.ethnicity;
+    var ethRow = { key: 'ethnicity', section: 'identity', label: 'Ethnicity', reviewLabel: 'Ethnicity',
+      fr: m2Text(frEth), ath: m2Text(m2ItemLabel(athEth)), differs: false, includable: false };
+    if (frEth) {
+      var frEthCat = m2FrCategory(frEth);
+      var same = frEthCat === m2Category(M2_ETH_CODES, athEth);
+      var ethNew = same ? athEth : m2BaseItem(M2_ETH_CODES, M2_ETH_BASE, frEthCat);
+      var ethUnknown = frEth === 'Unknown';
+      var ethUnmapped = !M2_ETH_BASE[frEthCat];
+      var ethDiff = !!ath && !same && !ethUnknown && !ethUnmapped;
+      ethRow.unknown = ethUnknown;
+      ethRow.blockedReason = ethUnmapped ? M2_COPY.noAthenaValue : null;
+      ethRow.differs = ethDiff;
+      ethRow.includable = ethDiff;
+      ethRow.defaultInclude = ethDiff;
+      ethRow.newDisplay = function () { return m2Text(m2ItemLabel(ethNew)); };
+      ethRow.writes = function () { return [{ path: 'ethnicity', value: ethNew }]; };
+      ethRow.wire = function () { return null; };
+    }
+    rows.push(ethRow);
+
+    // Veteran status: read-only; no UDS is an absent value, not a failure (D-193).
+    rows.push(m2ReadOnly('veteran', 'identity', 'Veteran status', hasUds ? p.uds.veteranStatus : null, ath && ath.veteranStatus));
+    return rows;
+  }
+
+  function m2ContactRows(p, ath, c31) {
+    var rows = [];
+    var c = p.contact || {};
+    var ac = (ath && ath.contact) || {};
+    function ex(sim, getter) { return ath ? getter(ath) : null; }
+    var addrDef = composedAddressDef(ex, p.address);
+    var frAddr = m2AddrLine(p.address);
+    var athAddr = ath ? m2AddrLine(ath.address) : null;
+    var addrDiff = !m2Blank(frAddr) && !(ath && m2AddrEqual(p.address, ath.address));
+    rows.push({
+      key: 'address', section: 'contact', label: 'Address', reviewLabel: 'Address',
+      fr: m2Text(frAddr), ath: m2Text(athAddr),
+      differs: addrDiff, includable: addrDiff, defaultInclude: addrDiff,
+      newDisplay: function () { return m2Text(frAddr); },
+      writes: function () {
+        var a = p.address || {};
+        return ['line1', 'line2', 'city', 'state', 'postalCode'].map(function (k) { return { path: 'address.' + k, value: a[k] || null }; });
+      },
+      wire: function () { return m2Clone(addrDef.frhcParts); },
+    });
+    rows.push(m2ReadOnly('country', 'contact', 'Country', p.address && p.address.country,
+      m2NotSupplied(c31, 'country') ? null : (ath && ath.address && ath.address.country)));
+    function phoneEq(a, b) { return m2Digits(a) === m2Digits(b); }
+    rows.push(m2Scalar('homePhone', 'contact', 'Home phone', c.homePhone, ac.homePhone, { path: 'contact.homePhone', equal: phoneEq }));
+    rows.push(m2Scalar('mobilePhone', 'contact', 'Mobile phone', c.mobilePhone, ac.mobilePhone, { path: 'contact.mobilePhone', equal: phoneEq }));
+    rows.push(m2ReadOnly('workPhone', 'contact', 'Work phone', c.workPhone, ac.workPhone));
+    rows.push(m2Scalar('email', 'contact', 'Email', c.email, ac.email, { path: 'contact.email' }));
+    return rows;
+  }
+
+  // Guarantor (2f; D-140, D-150, D-162, D-165, D-169, D-339). Guarantor SSN
+  // never shows (D-140).
+  function m2GuarantorRows(p, ath) {
+    var g = p.guarantor;
+    var ag = ath ? ath.guarantor : null;
+    var notRead = !ath || ath.guarantorNotRead;
+    var labels = { g_name: 'Name', g_dob: 'Date of birth', g_rel: 'Relationship', g_addr: 'Address', g_phone: 'Phone', g_email: 'Email' };
+    var reviewLabels = { g_name: 'Guarantor name', g_dob: 'Guarantor date of birth', g_rel: 'Guarantor relationship',
+      g_addr: 'Guarantor address', g_phone: 'Guarantor phone', g_email: 'Guarantor email' };
+    var athVals = {
+      g_name: ag ? m2PersonName(ag) : null,
+      g_dob: ag ? m2Date(ag.dateOfBirth) : null,
+      g_rel: ag && ag.relationship,
+      g_addr: ag ? (ag.sameAsPatient ? M2_COPY.sameAsPatient : m2AddrLine(ag.address)) : null,
+      g_phone: ag && ag.phone,
+      g_email: ag && ag.email,
+    };
+    var keys = ['g_name', 'g_dob', 'g_rel', 'g_addr', 'g_phone', 'g_email'];
+    function base(k) { return { key: k, section: 'guarantor', label: labels[k], reviewLabel: reviewLabels[k] }; }
+
+    // athena-only guarantor: FrontRunner shows "—"; nothing can be included.
+    if (!g) {
+      return keys.map(function (k) {
+        var r = base(k); r.fr = '—'; r.ath = m2Text(athVals[k]); r.differs = false; r.includable = false; return r;
+      });
+    }
+    // "Self" (D-339): every row shows Self; only Relationship can be included;
+    // the other rows aren't differing and don't count in the summary.
+    if (g.self) {
+      return keys.map(function (k) {
+        var r = base(k);
+        r.fr = M2_COPY.self; r.self = true; r.ath = m2Text(athVals[k]);
+        if (k !== 'g_rel') { r.differs = false; r.includable = false; return r; }
+        var relDiff = !notRead && m2Norm(athVals.g_rel) !== 'self';
+        r.differs = relDiff; r.includable = relDiff; r.defaultInclude = relDiff; r.selfOnly = true;
+        r.newDisplay = function () { return M2_COPY.self; };
+        r.writes = function () { return [{ path: 'guarantor.relationship', value: 'Self' }]; };
+        r.wire = function () { return null; };
+        return r;
+      });
+    }
+
+    var rows = [];
+    function frRow(k, frDisplay, differs, writes, extra) {
+      var r = base(k);
+      r.fr = frDisplay; r.ath = m2Text(athVals[k]);
+      r.differs = !notRead && differs; r.includable = r.differs; r.defaultInclude = r.differs;
+      r.newDisplay = function () { return frDisplay; };
+      r.writes = writes;
+      r.wire = function () { return null; };
+      if (extra) Object.keys(extra).forEach(function (x) { r[x] = extra[x]; });
+      return r;
+    }
+    var frName = m2PersonName(g);
+    rows.push(frRow('g_name', m2Text(frName), !m2Blank(frName) && m2Norm(frName) !== m2Norm(athVals.g_name), function () {
+      return [{ path: 'guarantor.firstName', value: g.firstName }, { path: 'guarantor.middleName', value: g.middleName },
+        { path: 'guarantor.lastName', value: g.lastName }, { path: 'guarantor.suffix', value: g.suffix }];
+    }));
+    rows.push(frRow('g_dob', m2Text(m2Date(g.dateOfBirth)), !m2Blank(g.dateOfBirth) && m2Norm(m2Date(g.dateOfBirth)) !== m2Norm(athVals.g_dob), function () {
+      return [{ path: 'guarantor.dateOfBirth', value: g.dateOfBirth }];
+    }));
+    // Relationship with no athena equivalent: can't post; others still post (D-165).
+    var relMapped = M2_ATHENA_GUARANTOR_RELATIONSHIPS.some(function (r) { return m2Norm(r) === m2Norm(g.relationship); });
+    var relRow = frRow('g_rel', m2Text(g.relationship), !m2Blank(g.relationship) && m2Norm(g.relationship) !== m2Norm(athVals.g_rel), function () {
+      return [{ path: 'guarantor.relationship', value: g.relationship }];
+    });
+    if (!relMapped && !m2Blank(g.relationship)) {
+      relRow.differs = false; relRow.includable = false; relRow.defaultInclude = false;
+      relRow.blockedReason = M2_COPY.noAthenaValue;
+    }
+    rows.push(relRow);
+    // Address: "Same as patient" against the patient's own address is a match (D-169).
+    var frPatientAddr = p.address || null;
+    var athPatientAddr = ath ? ath.address : null;
+    var frGAddr = g.sameAsPatient ? frPatientAddr : g.address;
+    var athGAddr = ag ? (ag.sameAsPatient ? athPatientAddr : ag.address) : null;
+    var addrMatch = !!ag && (
+      (g.sameAsPatient && ag.sameAsPatient) ||
+      m2AddrEqual(frGAddr, athGAddr) ||
+      (g.sameAsPatient && (m2AddrEqual(athGAddr, frPatientAddr) || m2AddrEqual(athGAddr, athPatientAddr))) ||
+      (ag.sameAsPatient && (m2AddrEqual(frGAddr, athPatientAddr) || m2AddrEqual(frGAddr, frPatientAddr))));
+    rows.push(frRow('g_addr', g.sameAsPatient ? M2_COPY.sameAsPatient : m2Text(m2AddrLine(g.address)), !addrMatch, function () {
+      return g.sameAsPatient
+        ? [{ path: 'guarantor.sameAsPatient', value: true }, { path: 'guarantor.address', value: null }]
+        : [{ path: 'guarantor.sameAsPatient', value: false }, { path: 'guarantor.address', value: g.address }];
+    }));
+    // Phone: FrontRunner holds home, work and mobile; athena holds one. A
+    // match is any of the three equal on all 10 digits (2f; D-342 labels).
+    var phones = g.phones || {};
+    var choices = [['home', 'Home'], ['work', 'Work'], ['cell', 'Mobile']]
+      .filter(function (t) { return !m2Blank(phones[t[0]]); })
+      .map(function (t) { return { type: t[0], label: t[1], value: phones[t[0]] }; });
+    var athDigits = m2Digits(athVals.g_phone);
+    var match = null;
+    choices.forEach(function (ch) { if (!match && athDigits.length === 10 && m2Digits(ch.value) === athDigits) match = ch; });
+    var phoneRow;
+    if (match) {
+      phoneRow = frRow('g_phone', match.value, false, function () { return []; });
+    } else if (!choices.length) {
+      // No FrontRunner phone: "—", can't be included.
+      phoneRow = frRow('g_phone', '—', false, function () { return []; });
+    } else {
+      // No match: all three, labelled; none pre-selected (D-162).
+      phoneRow = frRow('g_phone', choices.map(function (ch) { return ch.label + ' ' + ch.value; }), true,
+        function (choice) { return [{ path: 'guarantor.phone', value: choice }]; }, { phoneChoices: choices });
+      phoneRow.newDisplay = function (choice) { return m2Text(choice); };
+    }
+    rows.push(phoneRow);
+    rows.push(frRow('g_email', m2Text(g.email), !m2Blank(g.email) && m2Norm(g.email) !== m2Norm(athVals.g_email), function () {
+      return [{ path: 'guarantor.email', value: g.email }];
+    }));
+    return rows;
+  }
+
+  // Employer: read-only (D-138).
+  function m2EmployerRows(p, ath) {
+    var e = p.employer || {};
+    var ae = (ath && ath.employer) || {};
     return [
-      { label: 'Mobile phone', frhc: c.mobilePhone, existing: ex((c.mobilePhone || '').replace(/[()]/g, '').replace(/\s+/g, '-'), function (ath) { return ath.contact && ath.contact.mobilePhone; }) },
-      { label: 'Home phone', frhc: c.homePhone, existing: ex(c.homePhone, function (ath) { return ath.contact && ath.contact.homePhone; }) },
-      { label: 'Email', frhc: c.email, existing: ex(c.email, function (ath) { return ath.contact && ath.contact.email; }) },
-      // 'Preferred contact method' row REMOVED 2026-08-19 (Craig's demographics
-      // field-set review): an MU checkbox athena's own docs call "not used by
-      // any automated systems" — and athena has no single such field anyway
-      // (nine contactpreference_<purpose>_<channel> booleans), so the EXISTING
-      // column was null by construction.
-      composedAddressDef(ex, p.address),
-      { label: 'Emergency contact', frhc: emergency, existing: ex(emergency, function (ath) { return composeEmergencyLine(ath.emergencyContact); }) },
+      m2ReadOnly('emp_name', 'employer', 'Name', e.name, ae.name, 'Employer name'),
+      m2ReadOnly('emp_phone', 'employer', 'Phone', e.phone, ae.phone, 'Employer phone'),
+      m2ReadOnly('emp_addr', 'employer', 'Address', m2AddrLine(e.address), m2AddrLine(ae.address), 'Employer address'),
     ];
+  }
+
+  // ---- Custom values (D-365, D-368) -------------------------------------------
+  // Custom lets staff set athena's value. Typed rows check what is typed as
+  // staff type (D-368); pick lists offer athena's own values (MOCK lists).
+  // def: { kind: 'text' | 'parts' | 'pick', parts?, options?, placeholder?,
+  //        filled(v), validate(v) -> hint | null, display(v), equalsAth(v),
+  //        writes(v), wire(v), normalize?(v) }.
+  var M2_HINTS = {
+    phone: 'Enter a 10-digit phone number',
+    date: 'Enter a real date as MM/DD/YYYY',
+    future: "Date of birth can't be in the future",
+    ssn: 'Enter a 9-digit SSN',
+    email: 'Enter an email like name@example.com',
+    name: 'Enter a first and last name',
+    address: 'Enter street, city, state and ZIP',
+  };
+  var M2_NAME_PARTS = [
+    { key: 'first', short: 'First', required: true },
+    { key: 'middle', short: 'Middle', required: false },
+    { key: 'last', short: 'Last', required: true },
+  ];
+  var M2_ADDR_PARTS = [
+    { key: 'line1', short: 'Address 1', required: true },
+    { key: 'line2', short: 'Address 2', required: false },
+    { key: 'city', short: 'City', required: true },
+    { key: 'state', short: 'State', required: true },
+    { key: 'postalCode', short: 'ZIP', required: true },
+  ];
+  // athena's own values for the pick lists. PROTOTYPE ONLY (mock lists).
+  var M2_ATHENA_SEX = ['Female', 'Male'];
+  function M2_RACE_CODES_ORDER() { return Object.keys(M2_RACE_CODES); }
+  function m2CodeOptions(table) {
+    return Object.keys(table).filter(function (c) { return c !== 'UNK'; })
+      .map(function (c) { return { value: c, label: table[c][0] }; });
+  }
+  // MM/DD/YYYY that is a real calendar date -> ISO, else null.
+  function m2ParseDate(v) {
+    var m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(String(v || '').trim());
+    if (!m) return null;
+    var mo = +m[1], d = +m[2], y = +m[3];
+    var dt = new Date(Date.UTC(y, mo - 1, d));
+    if (y < 1850 || dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) return null;
+    return m[3] + '-' + m[1] + '-' + m[2];
+  }
+  function m2TodayIso() {
+    var t = new Date();
+    var pad = function (n) { return (n < 10 ? '0' : '') + n; };
+    return t.getFullYear() + '-' + pad(t.getMonth() + 1) + '-' + pad(t.getDate());
+  }
+  function m2FormatPhone(v) {
+    var d = m2Digits(v);
+    return d.length === 10 ? '(' + d.slice(0, 3) + ') ' + d.slice(3, 6) + '-' + d.slice(6) : String(v || '').trim();
+  }
+  function m2FormatSsn(v) {
+    var d = String(v || '').replace(/\D/g, '');
+    return d.length === 9 ? d.slice(0, 3) + '-' + d.slice(3, 5) + '-' + d.slice(5) : String(v || '').trim();
+  }
+  function m2PartsFilled(v) {
+    return !!v && typeof v === 'object' && Object.keys(v).some(function (k) { return !m2Blank(v[k]); });
+  }
+  function m2PartsMissing(v, parts) {
+    return parts.some(function (pt) { return pt.required && m2Blank(v && v[pt.key]); });
+  }
+  function m2Trimmed(v, parts) {
+    var o = {};
+    parts.forEach(function (pt) { o[pt.key] = m2Blank(v && v[pt.key]) ? null : String(v[pt.key]).trim(); });
+    return o;
+  }
+  function m2TextDef(o) {
+    return {
+      kind: 'text', placeholder: o.placeholder || 'Custom…', inputMode: o.inputMode || null,
+      filled: function (v) { return !m2Blank(v); },
+      validate: o.validate, display: o.display || function (v) { return String(v).trim(); },
+      normalize: o.normalize || null, mask: !!o.mask,
+      equalsAth: o.equalsAth, writes: o.writes, wire: o.wire || function () { return null; },
+    };
+  }
+  function m2PhoneDef(athValue, path, wireKey) {
+    return m2TextDef({
+      placeholder: 'Phone…', inputMode: 'tel',
+      validate: function (v) { return m2Digits(v).length === 10 ? null : M2_HINTS.phone; },
+      display: m2FormatPhone, normalize: m2FormatPhone,
+      equalsAth: function (v) { return m2Digits(v) === m2Digits(athValue); },
+      writes: function (v) { return [{ path: path, value: m2FormatPhone(v) }]; },
+      wire: wireKey ? function (v) { var o = {}; o[wireKey] = m2FormatPhone(v); return o; } : null,
+    });
+  }
+  function m2EmailDef(athValue, path, wireKey) {
+    return m2TextDef({
+      placeholder: 'Email…', inputMode: 'email',
+      validate: function (v) { return /^[^\s@]+@[^\s@]+\.[^\s@.]+$/.test(String(v).trim()) ? null : M2_HINTS.email; },
+      equalsAth: function (v) { return m2Norm(v) === m2Norm(athValue); },
+      writes: function (v) { return [{ path: path, value: String(v).trim() }]; },
+      wire: wireKey ? function (v) { var o = {}; o[wireKey] = String(v).trim(); return o; } : null,
+    });
+  }
+  function m2DateDef(athIso, path, wireKey) {
+    return m2TextDef({
+      placeholder: 'MM/DD/YYYY',
+      validate: function (v) {
+        var iso = m2ParseDate(v);
+        if (!iso) return M2_HINTS.date;
+        return iso > m2TodayIso() ? M2_HINTS.future : null;
+      },
+      equalsAth: function (v) { return m2ParseDate(v) === String(athIso || '').slice(0, 10); },
+      writes: function (v) { return [{ path: path, value: m2ParseDate(v) }]; },
+      wire: wireKey ? function (v) { var o = {}; o[wireKey] = m2ParseDate(v); return o; } : null,
+    });
+  }
+  function m2NameDef(athLine, paths, wireKeys) {
+    function display(v) { var t = m2Trimmed(v, M2_NAME_PARTS); return [t.first, t.middle, t.last].filter(Boolean).join(' '); }
+    return {
+      kind: 'parts', parts: M2_NAME_PARTS,
+      filled: m2PartsFilled,
+      validate: function (v) { return m2PartsMissing(v, M2_NAME_PARTS) ? M2_HINTS.name : null; },
+      display: display,
+      equalsAth: function (v) { return m2Norm(display(v)) === m2Norm(athLine); },
+      writes: function (v) {
+        var t = m2Trimmed(v, M2_NAME_PARTS);
+        return M2_NAME_PARTS.map(function (pt) { return { path: paths[pt.key], value: t[pt.key] }; });
+      },
+      wire: function (v) {
+        if (!wireKeys) return null;
+        var t = m2Trimmed(v, M2_NAME_PARTS);
+        var o = {};
+        M2_NAME_PARTS.forEach(function (pt) { o[wireKeys[pt.key]] = t[pt.key]; });
+        return o;
+      },
+    };
+  }
+  function m2AddressDef(athAddr, writesFn, wire) {
+    return {
+      kind: 'parts', parts: M2_ADDR_PARTS,
+      filled: m2PartsFilled,
+      validate: function (v) { return m2PartsMissing(v, M2_ADDR_PARTS) ? M2_HINTS.address : null; },
+      display: function (v) { return m2AddrLine(m2Trimmed(v, M2_ADDR_PARTS)); },
+      equalsAth: function (v) { return !!athAddr && m2AddrEqual(m2Trimmed(v, M2_ADDR_PARTS), athAddr); },
+      writes: function (v) { return writesFn(m2Trimmed(v, M2_ADDR_PARTS)); },
+      wire: function (v) {
+        if (!wire) return null;
+        var t = m2Trimmed(v, M2_ADDR_PARTS);
+        return { address_line_1: t.line1, address_line_2: t.line2, city: t.city, state: t.state, zip_code: t.postalCode };
+      },
+    };
+  }
+  function m2PickDef(options, equalsAth, writes, wire) {
+    return {
+      kind: 'pick', options: options,
+      filled: function (v) { return !m2Blank(v); },
+      validate: function () { return null; },
+      display: function (v) {
+        var o = options.filter(function (x) { return x.value === v; })[0];
+        return o ? o.label : String(v);
+      },
+      equalsAth: equalsAth, writes: writes, wire: wire || function () { return null; },
+    };
+  }
+
+  // Several picks from athena's own list (race, PM-70): the pick replaces
+  // athena's list with exactly what was picked.
+  function m2MultiPickDef(options, equalsAth, writes) {
+    return {
+      kind: 'multi', options: options,
+      filled: function (v) { return Array.isArray(v) && v.length > 0; },
+      validate: function () { return null; },
+      display: function (v) {
+        return options.filter(function (o) { return v.indexOf(o.value) !== -1; }).map(function (o) { return o.label; });
+      },
+      equalsAth: equalsAth, writes: writes, wire: function () { return null; },
+    };
+  }
+
+  // Attaches each editable row's Custom definition. Read-only rows and the
+  // "Self" guarantor's other rows get none (D-339, D-365).
+  function m2AttachCustom(rows, p, ath) {
+    var byKey = {};
+    rows.forEach(function (r) { byKey[r.key] = r; });
+    var a = ath || {};
+    var ac = a.contact || {};
+    var ag = a.guarantor || null;
+    var defs = {
+      name: m2NameDef(byKey.name && byKey.name.ath,
+        { first: 'name.first', middle: 'name.middle', last: 'name.last' },
+        { first: 'first_name', middle: 'middle_name', last: 'last_name' }),
+      dob: m2DateDef(a.dateOfBirth, 'dateOfBirth', 'date_of_birth'),
+      sex: m2PickDef(M2_ATHENA_SEX.map(function (s) { return { value: s, label: s }; }),
+        function (v) { return m2SexEqual(v, a.sex); },
+        function (v) { return [{ path: 'sex', value: v }]; },
+        function (v) { return { gender: v }; }),
+      // NextGen: SSN offers no Custom value (SC-WRT-15, D-429).
+      ssn: null && (function () {
+        var last4Mode = m2SsnLast4Mode(ath);
+        return m2TextDef({
+          placeholder: '###-##-####', mask: true,
+          validate: function (v) { return String(v).replace(/\D/g, '').length === 9 && /^[\d\s-]+$/.test(String(v).trim()) ? null : M2_HINTS.ssn; },
+          display: m2FormatSsn, normalize: m2FormatSsn,
+          equalsAth: function (v) {
+            var d = String(v).replace(/\D/g, '');
+            return last4Mode ? d.slice(-4) === String(a.ssnLast4 || m2Last4(a.ssn) || '') : d === String(a.ssn || '').replace(/\D/g, '');
+          },
+          writes: function (v) { return [{ path: 'ssn', value: m2FormatSsn(v) }, { path: 'ssnLast4', value: m2Last4(v) }]; },
+        });
+      })(),
+      race: m2MultiPickDef(m2CodeOptions(M2_RACE_CODES),
+        function (v) {
+          var have = (a.race || []).map(function (it) { return it.code; }).sort().join('|');
+          return have === v.slice().sort().join('|');
+        },
+        function (v) {
+          var picked = M2_RACE_CODES_ORDER().filter(function (c) { return v.indexOf(c) !== -1; });
+          return [{ path: 'race', value: picked.map(function (c) { return { code: c, label: M2_RACE_CODES[c][0] }; }) }];
+        }),
+      ethnicity: m2PickDef(m2CodeOptions(M2_ETH_CODES),
+        function (v) { return !!a.ethnicity && a.ethnicity.code === v; },
+        function (v) { return [{ path: 'ethnicity', value: { code: v, label: M2_ETH_CODES[v][0] } }]; }),
+      address: m2AddressDef(a.address, function (t) {
+        return ['line1', 'line2', 'city', 'state', 'postalCode'].map(function (k) { return { path: 'address.' + k, value: t[k] }; });
+      }, true),
+      homePhone: m2PhoneDef(ac.homePhone, 'contact.homePhone', 'home_phone'),
+      mobilePhone: m2PhoneDef(ac.mobilePhone, 'contact.mobilePhone', 'mobile_phone'),
+      email: m2EmailDef(ac.email, 'contact.email', 'email'),
+      g_name: m2NameDef(byKey.g_name && byKey.g_name.ath,
+        { first: 'guarantor.firstName', middle: 'guarantor.middleName', last: 'guarantor.lastName' }, null),
+      g_dob: m2DateDef(ag && ag.dateOfBirth, 'guarantor.dateOfBirth', null),
+      g_rel: m2PickDef(M2_ATHENA_GUARANTOR_RELATIONSHIPS.map(function (s) { return { value: s, label: s }; }),
+        function (v) { return m2Norm(v) === m2Norm(ag && ag.relationship); },
+        function (v) { return [{ path: 'guarantor.relationship', value: v }]; }),
+      g_addr: m2AddressDef(ag ? (ag.sameAsPatient ? a.address : ag.address) : null, function (t) {
+        return [{ path: 'guarantor.sameAsPatient', value: false }, { path: 'guarantor.address', value: t }];
+      }, false),
+      g_phone: m2PhoneDef(ag && ag.phone, 'guarantor.phone', null),
+      g_email: m2EmailDef(ag && ag.email, 'guarantor.email', null),
+    };
+    rows.forEach(function (r) {
+      if (r.readOnly) return;
+      if (r.self && r.key !== 'g_rel') return; // "Self": no controls (D-339)
+      if (defs[r.key]) r.custom = defs[r.key];
+    });
+  }
+
+  // D-193: each FrontRunner read feeds its own rows.
+  var M2_FR_SOURCES = ['patient record', 'guarantor', 'employer', 'uds'];
+  function m2RowSource(key) {
+    if (key.indexOf('g_') === 0) return 'guarantor';
+    if (key.indexOf('emp_') === 0) return 'employer';
+    if (key === 'race' || key === 'ethnicity' || key === 'veteran') return 'uds';
+    return 'patient record';
+  }
+  function m2FailedSources(c31, st) {
+    if (!c31 || !c31.frontRunnerReadFails || st.frRecovered) return [];
+    var f = c31.frontRunnerReadFails;
+    if (f === 'all') return M2_FR_SOURCES.slice();
+    return Array.isArray(f) ? f.slice() : [f];
+  }
+
+  // The whole screen's state for one draw. `st` is the open modal's state.
+  function m2Model(p, st) {
+    var c31 = currentC31;
+    var role = (c31 && c31.role) || { canPost: true };
+    var model = { p: p, c31: c31, st: st, role: role, rows: [], banners: [], panel: null };
+    // D-344: no view access — one message, no rows, no athena read.
+    if (role.canView === false) { model.panel = { kind: 'no-access', text: M2_COPY.noAccess }; return model; }
+    // D-45: no FrontRunner match; D-198 / D-340: no athena version.
+    if (c31 && c31.notInFrontRunner) { model.panel = { kind: 'not-in-frontrunner', text: M2_COPY.notInFrontRunner }; return model; }
+    if (c31 && c31.noAthenaVersion) { model.panel = { kind: 'no-athena-version', text: M2_COPY.noAthenaVersion }; return model; }
+    if (st.readCutoff) { model.panel = { kind: 'unavailable', text: M2_COPY.unavailable, retry: true }; return model; }
+    var recordState = m2RecordState(c31, st);
+    var postback = m2Postback(c31, st);
+    if (recordState.missing || postback.unreadable) {
+      model.panel = { kind: 'unavailable', text: M2_COPY.unavailable, retry: true };
+      return model;
+    }
+    // Non-scenario patient whose live athena read failed: the same panel
+    // (D-85) — no stale values show.
+    var ath = m2AthenaRecord(p, c31, st);
+    if (!ath) { model.panel = { kind: 'unavailable', text: M2_COPY.unavailable, retry: true }; return model; }
+    model.recordState = recordState;
+    model.ath = ath;
+
+    var rows = m2IdentityRows(p, ath).concat(m2ContactRows(p, ath, c31), m2GuarantorRows(p, ath), m2EmployerRows(p, ath));
+    // D-168: a switched-off listed field is not drawn at all.
+    rows = rows.filter(function (r) { return postback.on(r.key); });
+    m2AttachCustom(rows, p, ath);
+    var failed = m2FailedSources(c31, st);
+    var frFailedSections = {};
+    rows.forEach(function (r) {
+      if (failed.indexOf(m2RowSource(r.key)) === -1) return;
+      // A failed read blanks only its own rows; they can't be included (D-191).
+      r.failed = true;
+      r.fr = '—';
+      r.differs = false; r.includable = false; r.defaultInclude = false;
+      r.blockedReason = null; r.phoneChoices = null; r.unknown = false; r.self = false; r.fullSsn = false;
+      frFailedSections[r.section] = true;
+    });
+    // While a Retry runs, rows keep their "—" (D-194) — already the case.
+    // D-364 / D-367: each editable row's chosen source. "can't be included"
+    // reads "can't choose FrontRunner"; a differing row starts on FrontRunner,
+    // a matching one on athena; Post counts only rows whose chosen value
+    // differs from athena's.
+    rows.forEach(function (r) {
+      r.canFr = !!r.includable;
+      r.editable = r.canFr || !!r.custom;
+      var dflt = r.differs && r.canFr ? 'frhc' : 'existing';
+      var c = Object.prototype.hasOwnProperty.call(st.choice, r.key) ? st.choice[r.key] : dflt;
+      if (c === 'frhc' && !r.canFr) c = 'existing';
+      // Custom may be chosen with nothing typed yet (as on the insurance
+      // tabs): it posts nothing and needs no fix until something is typed.
+      if (c === 'custom' && !r.custom) c = dflt;
+      r.choice = c;
+      r.defaultChoice = dflt;
+      r.customValue = st.custom[r.key];
+      r.customFilled = !!(r.custom && r.custom.filled(r.customValue));
+      r.hint = c === 'custom' && r.customFilled ? r.custom.validate(r.customValue) : null;
+      r.delta = c === 'frhc' ? (r.differs || !!r.frPostsWhenChosen)
+        : c === 'custom' ? (r.customFilled && !r.hint && !r.custom.equalsAth(r.customValue)) : false;
+      r.include = r.delta;
+    });
+    model.rows = rows;
+    model.frAllFailed = failed.length === M2_FR_SOURCES.length;
+    model.frFailedSections = frFailedSections;
+
+    // 2e banners, in D-149's order; danger where posting is off (D-353).
+    if (recordState.available) {
+      if (recordState.deleted) model.banners.push(['danger', M2_COPY.deleted]);
+      if (recordState.merged) model.banners.push(['danger', M2_COPY.merged]);
+      if (recordState.deceasedDate) model.banners.push(['warning', M2_COPY.deceased(m2Date(recordState.deceasedDate))]);
+      if (recordState.inactive) model.banners.push(['warning', M2_COPY.inactive]);
+      // No restriction level reported → no banner (never "unrestricted").
+      if (recordState.restrictionLevel) model.banners.push(['warning', M2_COPY.restricted]);
+      if (recordState.testPatient) model.banners.push(['warning', M2_COPY.testPatient]);
+    }
+    model.included = rows.filter(function (r) { return r.include; });
+    model.invalid = rows.filter(function (r) { return !!r.hint; });
+    model.diffCount = rows.filter(function (r) { return r.differs; }).length;
+    // D-155: the FIRST reason that applies; the role reason covers a missing
+    // posting role and a read-only user alike (D-332).
+    var postOff = null;
+    if (!role.canPost || role.readOnly) postOff = M2_COPY.role;
+    else if (!recordState.available) postOff = M2_COPY.notAvailable;
+    else if (recordState.deleted) postOff = M2_COPY.deleted;
+    else if (recordState.merged) postOff = M2_COPY.merged;
+    else if (model.frAllFailed) postOff = M2_COPY.frUnavailable;
+    model.postOff = postOff;
+    // D-368: an invalid typed value sits just before "No changes to post".
+    model.blocked = postOff || (model.invalid.length ? M2_COPY.fixFields : (model.included.length ? null : M2_COPY.noChanges));
+    return model;
+  }
+
+  // 2i: one label per section, the OLDEST date, only when every FrontRunner
+  // value shown in the section is dated (D-156, D-164).
+  function m2AsOf(model, sectionKey) {
+    if (model.frFailedSections[sectionKey]) return null;
+    var dates = model.p.fieldDates;
+    if (!dates) return null;
+    var rows = model.rows.filter(function (r) { return r.section === sectionKey && !m2Blank(Array.isArray(r.fr) ? r.fr.join('') : r.fr); });
+    if (!rows.length) return null;
+    var oldest = null;
+    for (var i = 0; i < rows.length; i++) {
+      var d = dates[rows[i].key];
+      if (!d) return null;
+      if (!oldest || d < oldest) oldest = d;
+    }
+    return M2_COPY.asOf(m2Date(oldest));
+  }
+
+  // ---- The tab ----------------------------------------------------------------
+  // opts.onPostComplete: called once, on close, after a post saved anything
+  // (the Demographic Data modal chains the re-verify stamp there, as before).
+  function m2DemographicTabDef(p, opts) {
+    opts = opts || {};
+    return {
+      key: 'demographic',
+      label: 'Demographic',
+      ownsFooter: true,
+      render: function (panel, ctx) { renderM2Demographics(panel, ctx, opts); },
+    };
+  }
+
+  function m2Button(text, cls, variant) {
+    var b = el('button', cls || null, text);
+    b.type = 'button';
+    var outline = variant === 'outline';
+    css(b, {
+      background: outline ? '#fff' : THEME.navy, color: outline ? THEME.navy : '#fff',
+      border: '1px solid ' + THEME.navy, borderRadius: '8px', padding: '8px 18px',
+      fontSize: '13px', fontWeight: '600', cursor: 'pointer', fontFamily: 'inherit',
+    });
+    return b;
+  }
+  function m2SmallButton(text, cls, variant) {
+    var b = m2Button(text, cls, variant);
+    css(b, { padding: '4px 10px', fontSize: '12px' });
+    return b;
+  }
+  function m2SetEnabled(b, on) {
+    b.disabled = !on;
+    css(b, on ? { opacity: '1', cursor: 'pointer' } : { opacity: '0.55', cursor: 'default' });
+  }
+  function m2LinkButton(text, cls) {
+    // Same look as the modal footer's Cancel (teal text link).
+    var b = el('button', cls || null, text);
+    b.type = 'button';
+    css(b, {
+      background: 'transparent', border: 'none', color: THEME.teal, fontSize: '13px',
+      fontWeight: '600', cursor: 'pointer', fontFamily: 'inherit', padding: '6px 4px',
+    });
+    b.addEventListener('mouseenter', function () { b.style.textDecoration = 'underline'; });
+    b.addEventListener('mouseleave', function () { b.style.textDecoration = 'none'; });
+    return b;
+  }
+
+  function renderM2Demographics(panel, ctx, opts) {
+    var p = currentPatient;
+    if (!p) return;
+    // label | FrontRunner (radio + value) | athena (radio + value) | Custom (D-364).
+    var GRID = '112px minmax(0, 1.1fr) minmax(0, 1.1fr) minmax(0, 1fr)';
+    // Per-open state: a fresh read on every open (nothing carries over except
+    // what athena holds, M2_POST_RESULTS).
+    var st = {
+      choice: {},         // rowKey -> 'frhc' | 'existing' | 'custom' (staff's choice, D-364)
+      custom: {},         // rowKey -> typed / picked Custom value (D-365)
+      prevChoice: {},     // rowKey -> the radio to return to when Custom is cleared
+      external: [],       // athena-side changes seen on the Confirm re-read
+      recovered: false,   // record state / Postback configuration Retry succeeded
+      readCutoff: false,  // D-343: the read passed 20 s
+      readAttempt: 0,
+      frRecovered: false, // 2g: Retry brought the FrontRunner reads back
+      frRetries: 0,
+      frRetrying: false,
+      changeSeen: false,  // 2b-2: the Confirm re-read already ran
+      reveal: {},         // rowKey -> true while staff have a masked Custom box shown (ST-E5 ruling)
+    };
+    var view = 'loading';   // loading | compare | review | conflict
+    var loadText = M2_COPY.loading;
+    var onlyDiffs = null;   // null until the first comparison: then diffCount > 0 (D-361)
+    var marks = {};         // rowKey -> 'saved' | 'notSaved' (after a post)
+    var notes = {};         // rowKey -> muted note (live lane only)
+    var outcome = null;     // 'refused' | 'unreachable' | 'lastPostSaved'
+    var conflicts = null;   // rowKey -> { old, value, decision }
+    var phonePick = {};     // review: rowKey -> chosen value
+    var saving = null;      // null | { text }
+    var auditedCompare = false;
+    var rowEls = {};        // rowKey -> live controls of the drawn comparison row
+    var alive = true;
+    var uiTimers = [];
+    var store = m2PostStore(p.id);
+    var openC31 = currentC31;
+    var openPatientId = currentAthenaContext && currentAthenaContext.patientId;
+    // D-53 / D-352: the outcome of a post that finished after a switch shows
+    // on the first open after it finished — once.
+    if (store.lastPost) {
+      if (store.lastPost.allSaved) outcome = 'lastPostSaved';
+      else store.lastPost.notSaved.forEach(function (k) { marks[k] = 'notSaved'; });
+      store.lastPost = null;
+    }
+    function later(fn, ms) { var t = setTimeout(function () { if (alive) fn(); }, ms); uiTimers.push(t); return t; }
+    ctx.onTeardown(function () {
+      alive = false;
+      uiTimers.forEach(clearTimeout);
+      uiTimers = [];
+    });
+
+    var footerSlot = el('div', 'demo-footer');
+    css(footerSlot, { display: 'flex', alignItems: 'center', gap: '12px', flex: '1', minWidth: '0' });
+    ctx.setTabFooter('demographic', footerSlot);
+
+    function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+
+    // ---- Footer: [Cancel/Close link] [reason] [primary] (D-360) -----------
+    function drawFooter(f) {
+      clear(footerSlot);
+      var link = m2LinkButton(f.linkText || M2_COPY.cancel, 'demo-footer-link');
+      link.addEventListener('click', function () {
+        if (link.disabled) return;
+        if (f.onLink) f.onLink(); else closePostModal();
+      });
+      if (f.linkDisabled) { link.disabled = true; css(link, { opacity: '0.5', cursor: 'default' }); }
+      // As the mock's .foot (justify flex-end): with no reason the link sits
+      // beside the primary button (mock 1).
+      if (!f.reason) css(link, { marginLeft: 'auto' });
+      footerSlot.appendChild(link);
+      var reason = el('span', 'demo-post-reason', f.reason || '');
+      reason.setAttribute('role', 'status');
+      // As the mock's .foot .why: a shown reason takes the free space, which
+      // puts the link at the left (mock 7); with none the link sits by Post (mock 1).
+      css(reason, { fontSize: '12px', color: THEME.slate500, textAlign: 'right', minWidth: '0', flex: f.reason ? '1' : '0 0 auto' });
+      footerSlot.appendChild(reason);
+      if (f.primary) {
+        var b = m2Button(f.primary.text, f.primary.cls);
+        m2SetEnabled(b, !!f.primary.enabled);
+        b.addEventListener('click', function () { if (!b.disabled) f.primary.onClick(); });
+        footerSlot.appendChild(b);
+      }
+    }
+
+    // ---- Loading (D-343) ------------------------------------------------------
+    function startRead() {
+      view = 'loading';
+      loadText = M2_COPY.loading;
+      st.readCutoff = false;
+      st.readAttempt += 1;
+      draw();
+      var c31 = currentC31;
+      // D-344: no view access — no athena read runs at all.
+      if (c31 && c31.role && c31.role.canView === false) { view = 'compare'; draw(); return; }
+      var slow = !!(c31 && c31.athenaReadSlow) && st.readAttempt === 1;
+      later(function () { if (view === 'loading') { loadText = M2_COPY.stillLoading; draw(); } }, CIO_TIMING.stillLoadingMs);
+      later(function () { if (view === 'loading') { st.readCutoff = true; view = 'compare'; draw(); } }, CIO_TIMING.cutoffMs);
+      if (slow) return; // the answer never arrives inside the cutoff
+      later(function () {
+        if (view !== 'loading') return;
+        uiTimers.forEach(clearTimeout);
+        uiTimers = [];
+        view = 'compare';
+        draw();
+      }, CIO_TIMING.readMs);
+    }
+
+    // ---- Draw ---------------------------------------------------------------------
+    function draw() {
+      if (!alive) return;
+      // A full redraw keeps keyboard focus on the same control (radios, pick lists).
+      var act = document.activeElement;
+      var focusKey = act && panel.contains(act) ? act.getAttribute('data-m2-focus') : null;
+      clear(panel);
+      try { drawInner(); } finally {
+        if (focusKey) {
+          var again = panel.querySelector('[data-m2-focus="' + focusKey + '"]');
+          if (again && typeof again.focus === 'function') again.focus();
+        }
+      }
+    }
+    function drawInner() {
+      panel.setAttribute('data-m2-view', view);
+      var bar = m2PrototypeBar();
+      if (bar) panel.appendChild(bar);
+      if (view === 'loading') { drawLoading(); return; }
+      var model = m2Model(p, st);
+      panel.setAttribute('data-m2-panel', model.panel ? model.panel.kind : '');
+      if (model.panel) { drawPanelMessage(model); return; }
+      if (view === 'review') { drawReview(model); return; }
+      drawCompare(model);
+    }
+
+    function drawLoading() {
+      var line = el('div', 'demo-loading', loadText);
+      line.setAttribute('role', 'status');
+      css(line, { fontSize: '13px', color: THEME.slate500, fontStyle: 'italic', padding: '8px 0' });
+      panel.appendChild(line);
+      // The footer shows only Cancel (D-343).
+      drawFooter({ linkText: M2_COPY.cancel });
+    }
+
+    // Whole-panel states: one message, no rows (mock screen 8).
+    function drawPanelMessage(model) {
+      var box = el('div', 'demo-panel-message');
+      box.setAttribute('data-kind', model.panel.kind);
+      css(box, { textAlign: 'center', padding: '36px 20px' });
+      var m = el('div', 'demo-panel-text', model.panel.text);
+      m.setAttribute('role', model.panel.kind === 'unavailable' ? 'alert' : 'status');
+      css(m, { fontSize: '13px', fontWeight: '600', color: THEME.slate900, marginBottom: model.panel.retry ? '12px' : '0' });
+      box.appendChild(m);
+      if (model.panel.retry) {
+        var retry = m2SmallButton(M2_COPY.retry, 'demo-panel-retry', 'outline');
+        retry.addEventListener('click', function () {
+          st.recovered = true;
+          startRead();
+        });
+        box.appendChild(retry);
+      }
+      panel.appendChild(box);
+      drawFooter({ linkText: M2_COPY.close });
+    }
+
+    // ---- Comparison (also the conflict step and the result) ------------------------
+    // Row controls follow the insurance tabs (D-364): a FrontRunner radio, an
+    // athena radio and a Custom radio + input per editable row, with "Select
+    // all" under the FrontRunner and athena headings.
+    function controlsOff(model) {
+      return !!model.postOff || st.frRetrying || view === 'conflict' || !!saving;
+    }
+    function eligibleRows(model, src) {
+      return model.rows.filter(function (r) { return r.editable && (src !== 'frhc' || r.canFr); });
+    }
+    function drawCompare(model) {
+      var conflictMode = view === 'conflict';
+      model.banners.forEach(function (b) { panel.appendChild(m2Banner(b[0], b[1])); });
+      if (conflictMode) panel.appendChild(m2Banner('warning', M2_COPY.conflictHead, 'demo-conflict-head'));
+      if (outcome === 'refused') panel.appendChild(m2Banner('danger', M2_COPY.refused, 'demo-refused'));
+      if (outcome === 'unreachable') panel.appendChild(m2Banner('danger', M2_COPY.unreachable, 'demo-unreachable'));
+      if (outcome === 'lastPostSaved') panel.appendChild(m2Banner('success', M2_COPY.lastPostSaved, 'demo-last-post'));
+
+      // D-361 (today's `diffCount > 0` default), taken from the first
+      // comparison that has a summary to show.
+      if (onlyDiffs === null && !model.frAllFailed) onlyDiffs = model.diffCount > 0;
+      // No summary while every FrontRunner read is unavailable (D-190); a
+      // partial failure counts only the rows that loaded.
+      if (!model.frAllFailed) panel.appendChild(diffBar(model));
+      panel.appendChild(sourceNote(model));
+
+      panel.appendChild(columnHeads(model));
+      // Every read failed: ONE message for the whole column (D-159, D-193).
+      if (model.frAllFailed) panel.appendChild(frUnavailableLine(model, 'all'));
+
+      rowEls = {};
+      var ssnShown = false;
+      M2_SECTIONS.forEach(function (sec) {
+        var rows = model.rows.filter(function (r) { return r.section === sec.key; });
+        if (!rows.length) return;
+        // D-370: under "Show only differences" a section with no rows left to
+        // show is hidden, heading included — unless its FrontRunner read
+        // failed (its message and Retry always show).
+        var failedHere = !model.frAllFailed && !!model.frFailedSections[sec.key];
+        if (onlyDiffs && !failedHere && !rows.some(rowStaysVisible)) return;
+        panel.appendChild(sectionHeading(model, sec));
+        rows.forEach(function (r) {
+          var hidden = !!onlyDiffs && !rowStaysVisible(r);
+          var rowEl = drawRow(model, r);
+          if (hidden) rowEl.style.display = 'none';
+          else if (r.key === 'ssn' && r.fullSsn) ssnShown = true;
+          panel.appendChild(rowEl);
+        });
+      });
+      // D-83: a full-SSN display writes a (mock) audit entry.
+      if (ssnShown && !auditedCompare) { auditedCompare = true; m2AuditSsn(p.id, 'compare'); }
+
+      if (conflictMode) {
+        drawFooter({
+          linkText: M2_COPY.cancel,
+          onLink: function () { conflicts = null; view = 'compare'; draw(); },
+          reason: model.included.length ? '' : M2_COPY.noChanges,
+          primary: {
+            text: M2_COPY.confirm, cls: 'demo-confirm', enabled: true,
+            onClick: function () {
+              conflicts = null;
+              var m = m2Model(p, st);
+              // "Keep athena's" left nothing to post: nothing posts (D-78).
+              if (!m.included.length) { view = 'compare'; draw(); return; }
+              view = 'review';
+              send(m, m.included);
+            },
+          },
+        });
+        return;
+      }
+      compareFooter(model);
+    }
+
+    function compareFooter(model) {
+      var n = model.included.length;
+      var reason = model.blocked;
+      if (!reason && st.frRetrying) reason = ''; // disabled while a Retry runs (D-194), no new copy
+      drawFooter({
+        linkText: (outcome === 'lastPostSaved' || Object.keys(marks).some(function (k) { return marks[k] === 'saved'; })) ? M2_COPY.close : M2_COPY.cancel,
+        reason: reason || '',
+        primary: {
+          text: M2_COPY.postN(n), cls: 'demo-post-btn', enabled: !model.blocked && !st.frRetrying,
+          onClick: function () {
+            phonePick = {};
+            view = 'review';
+            draw();
+          },
+        },
+      });
+    }
+
+    // label | FrontRunner + Select all | athena + Select all | Custom (D-364).
+    function columnHeads(model) {
+      var head = el('div', 'demo-cols');
+      css(head, { display: 'grid', gridTemplateColumns: GRID, gap: '8px', alignItems: 'end', padding: '4px 0 10px', borderBottom: '1px solid ' + THEME.border });
+      head.appendChild(el('div'));
+      var off = controlsOff(model);
+      [['frhc', 'FrontRunner'], ['existing', 'NextGen']].forEach(function (pair) {
+        var c = el('div', 'demo-col-head');
+        c.setAttribute('data-source', pair[0]);
+        css(c, { display: 'flex', flexDirection: 'column', alignItems: 'flex-start', minWidth: '0' });
+        var t = el('div', null, pair[1]);
+        css(t, { fontSize: '12px', fontWeight: '700', letterSpacing: '0.5px', color: pair[0] === 'frhc' ? THEME.navy : THEME.slate500 });
+        c.appendChild(t);
+        var rows = eligibleRows(model, pair[0]);
+        if (rows.length) {
+          var all = cmpSelectAllButton(pair[1], pair[0], rows.length);
+          all.classList.add('demo-select-all');
+          if (off) { all.disabled = true; css(all, { opacity: '0.5', cursor: 'default' }); }
+          all.addEventListener('click', function () {
+            if (all.disabled) return;
+            rows.forEach(function (r) {
+              st.choice[r.key] = pair[0];
+              st.prevChoice[r.key] = pair[0];
+            });
+            draw();
+          });
+          c.appendChild(all);
+        }
+        head.appendChild(c);
+      });
+      var cu = el('div', null, 'Custom');
+      css(cu, { fontSize: '12px', fontWeight: '700', letterSpacing: '0.5px', color: THEME.slate500, minWidth: '0' });
+      head.appendChild(cu);
+      return head;
+    }
+
+    // Rows that "Show only differences" keeps (D-361): differing rows, plus
+    // rows staff must still see — a can't-post note, a failed read, a post
+    // outcome, a conflict, or a value staff chose to post / typed.
+    function rowStaysVisible(r) {
+      return r.differs || !!r.blockedReason || !!r.failed || !!marks[r.key] || !!(conflicts && conflicts[r.key]) ||
+        !!r.delta || !!r.hint || r.choice === 'custom';
+    }
+
+    function diffBar(model) {
+      var n = model.diffCount;
+      var bar = el('div', 'cmp-diff-bar');
+      css(bar, {
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+        gap: '10px', flexWrap: 'wrap', padding: '8px 10px', marginBottom: '12px', borderRadius: '8px',
+        border: '1px solid ' + (n ? 'rgba(180, 83, 9, 0.35)' : THEME.borderSoft),
+        background: n ? THEME.amberBg : THEME.inset,
+      });
+      if (n) {
+        var summary = el('span', 'cmp-diff-summary', M2_COPY.diffSummary(n));
+        css(summary, { fontSize: '12px', fontWeight: '700', color: THEME.amber });
+        bar.appendChild(summary);
+        var wrap = document.createElement('label');
+        css(wrap, { display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '12px', fontWeight: '600', color: THEME.slate900 });
+        var toggle = document.createElement('input');
+        toggle.type = 'checkbox';
+        toggle.checked = !!onlyDiffs;
+        toggle.className = 'cmp-diff-toggle';
+        css(toggle, { accentColor: THEME.navy, margin: '0', flex: 'none' });
+        toggle.addEventListener('change', function () { onlyDiffs = toggle.checked; draw(); });
+        wrap.appendChild(toggle);
+        wrap.appendChild(el('span', null, M2_COPY.showOnly));
+        bar.appendChild(wrap);
+      } else {
+        var none = el('span', 'cmp-nodiff', M2_COPY.noDiffs);
+        css(none, { fontSize: '12px', fontStyle: 'italic', color: THEME.slate500 });
+        bar.appendChild(none);
+      }
+      return bar;
+    }
+
+    // athena-column provenance, as on today's comparison tabs.
+    function sourceNote(model) {
+      var text;
+      var warn = false;
+      if (model.c31) text = 'NextGen = mock values (prototype scenario)';
+      else if (currentAthenaDemographicsMeta.source === 'orion') text = 'NextGen = live values (via Orion)';
+      else text = 'NextGen = simulated values (live lane not configured)';
+      var n = el('div', 'cmp-existing-source', text);
+      css(n, { fontSize: '12px', fontStyle: 'italic', color: warn ? THEME.amber : THEME.slate500, margin: '-4px 0 10px' });
+      return n;
+    }
+
+    // D-363 / D-366: the name in small bold uppercase in the label column, a
+    // thin rule below, "as of" in small muted italics in the FrontRunner
+    // column — or, after a failed read, its message and Retry in that place (D-193).
+    function sectionHeading(model, sec) {
+      var h = el('div', 'demo-section');
+      h.setAttribute('data-section', sec.key);
+      css(h, { display: 'grid', gridTemplateColumns: GRID, gap: '8px', alignItems: 'center', padding: '12px 0 4px', borderBottom: '1px solid ' + THEME.borderSoft });
+      var name = el('span', 'demo-section-name', sec.label);
+      css(name, { fontSize: '12px', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '0.04em', color: THEME.navy, minWidth: '0', overflowWrap: 'break-word' });
+      h.appendChild(name);
+      if (!model.frAllFailed && model.frFailedSections[sec.key]) {
+        var err = frUnavailableLine(model, sec.key);
+        css(err, { gridColumn: '2 / 5', margin: '0', padding: '0' });
+        h.appendChild(err);
+      } else {
+        var asOf = m2AsOf(model, sec.key);
+        var ao = el('span', asOf ? 'demo-as-of' : null, asOf || '');
+        css(ao, { fontSize: '11.5px', fontStyle: 'italic', color: THEME.slate500 });
+        h.appendChild(ao);
+        h.appendChild(el('span'));
+        h.appendChild(el('span'));
+      }
+      return h;
+    }
+
+    // "FrontRunner values unavailable — retry" + Retry (2g; D-194, D-196, D-356).
+    function frUnavailableLine(model, where) {
+      var line = el('div', 'demo-fr-unavailable');
+      line.setAttribute('data-fr-scope', where);
+      css(line, { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', padding: '10px 0 4px' });
+      var t = el('span', null, M2_COPY.frUnavailable);
+      css(t, { fontSize: '12px', fontWeight: '600', color: '#b91c1c' });
+      line.appendChild(t);
+      var retry = m2SmallButton(st.frRetrying ? M2_COPY.retrying : M2_COPY.retry, 'demo-fr-retry', 'outline');
+      m2SetEnabled(retry, !st.frRetrying);
+      retry.addEventListener('click', function () {
+        if (retry.disabled || st.frRetrying) return;
+        var failedKeys = model.rows.filter(function (r) { return r.failed; }).map(function (r) { return r.key; });
+        st.frRetrying = true;
+        draw();
+        later(function () {
+          st.frRetrying = false;
+          st.frRetries += 1;
+          // A scenario can make the first Retry clicks fail too (2g).
+          if (st.frRetries > ((currentC31 && currentC31.frontRunnerRetryFailures) || 0)) {
+            st.frRecovered = true;
+            // Rows that come back take their default; rows that already
+            // loaded keep staff's choices (D-197, D-367).
+            failedKeys.forEach(function (k) { delete st.choice[k]; delete st.custom[k]; delete st.prevChoice[k]; });
+          }
+          draw();
+        }, CIO_TIMING.readMs);
+      });
+      line.appendChild(retry);
+      return line;
+    }
+
+    function valueCell(value, opts2) {
+      opts2 = opts2 || {};
+      var c = el('div', opts2.cls || null);
+      css(c, { fontSize: '12px', color: THEME.slate900, minWidth: '0', overflowWrap: 'break-word', lineHeight: '1.35' });
+      var lines = Array.isArray(value) ? value : [value];
+      var holder = c;
+      if (opts2.highlight) {
+        holder = el('span', 'demo-hl');
+        css(holder, { display: 'inline-block', color: THEME.amber, background: THEME.amberBg, borderRadius: '4px', padding: '0 4px' });
+        c.appendChild(holder);
+      }
+      lines.forEach(function (line, i) {
+        var s = el(lines.length > 1 ? 'div' : 'span', null, line);
+        if (opts2.mono) css(s, { fontFamily: THEME.mono });
+        if (opts2.bold) css(s, { fontWeight: '700' });
+        if (line === '—') css(s, { color: THEME.slate500 });
+        holder.appendChild(s);
+      });
+      return c;
+    }
+    function subNote(text, cls, color, weight) {
+      var n = el('div', cls, text);
+      css(n, { fontSize: '11.5px', color: color, fontWeight: weight || '600', marginTop: '2px' });
+      return n;
+    }
+
+    // A source value (one line or several) inside the shared radio cell.
+    function fillValue(span, value, r, bold) {
+      while (span.firstChild) span.removeChild(span.firstChild);
+      var lines = Array.isArray(value) ? value : [value];
+      lines.forEach(function (line) {
+        var s = el(lines.length > 1 ? 'div' : 'span', null, line);
+        if (r.mono) css(s, { fontFamily: THEME.mono });
+        if (bold) css(s, { fontWeight: '700' });
+        if (line === '—') css(s, { color: THEME.slate500 });
+        span.appendChild(s);
+      });
+    }
+    function sourceRadio(model, r, src, value, highlight, enabled) {
+      var cell = cmpSourceCell('demo-choice-' + r.key, src, '', r.choice === src, highlight);
+      cell.radio.className = 'demo-choice';
+      cell.radio.setAttribute('data-m2-focus', r.key + ':' + src);
+      cell.radio.setAttribute('aria-label', r.reviewLabel + ' use ' + (src === 'frhc' ? 'FrontRunner' : 'athena') + ' value');
+      if (!enabled) { cell.radio.disabled = true; css(cell.wrap, { cursor: 'default' }); }
+      fillValue(cell.span, value, r, src === 'frhc' && r.self);
+      if (highlight) cell.span.classList.add('demo-hl');
+      cell.radio.addEventListener('change', function () {
+        if (!cell.radio.checked) return;
+        st.choice[r.key] = src;
+        st.prevChoice[r.key] = src;
+        draw();
+      });
+      return cell;
+    }
+
+    function drawRow(model, r) {
+      var row = el('div', 'demo-row');
+      row.setAttribute('data-row-key', r.key);
+      row.setAttribute('data-field', r.label);
+      row.setAttribute('data-section', r.section);
+      row.setAttribute('data-mismatch', r.differs ? '1' : '0');
+      if (r.readOnly) row.setAttribute('data-read-only', '1');
+      if (r.failed) row.setAttribute('data-failed', '1');
+      css(row, { display: 'grid', gridTemplateColumns: GRID, gap: '8px', alignItems: 'start', padding: '9px 0', borderBottom: '1px solid ' + THEME.borderSoft });
+      var refs = { row: row, r: r };
+      rowEls[r.key] = refs;
+
+      var label = el('div', null, r.label);
+      css(label, { fontSize: '12px', color: THEME.slate500, minWidth: '0', overflowWrap: 'break-word', paddingTop: '1px' });
+      row.appendChild(label);
+
+      var off = controlsOff(model);
+      var cf = conflicts && conflicts[r.key];
+      var athValue = cf ? cf.old : r.ath;
+
+      // FrontRunner column. Read-only rows and the "Self" guarantor's other
+      // rows have no choice (D-364, D-339).
+      var fr;
+      if (r.editable) {
+        fr = el('div', 'frhc-cell demo-fr');
+        css(fr, { minWidth: '0' });
+        refs.fr = sourceRadio(model, r, 'frhc', r.fr, false, r.canFr && !off);
+        fr.appendChild(refs.fr.wrap);
+      } else {
+        fr = valueCell(r.fr, { cls: 'frhc-cell demo-fr', mono: r.mono, bold: r.self });
+      }
+      if (r.readOnly) {
+        var tag = el('span', 'demo-read-only', M2_COPY.readOnly);
+        css(tag, { fontSize: '10.5px', fontWeight: '700', color: THEME.slate500, background: THEME.inset, border: '1px solid ' + THEME.border, borderRadius: '999px', padding: '1px 7px', marginLeft: '4px', whiteSpace: 'nowrap' });
+        fr.appendChild(tag);
+      }
+      if (r.unknown) fr.appendChild(subNote(M2_COPY.unknownNote, 'demo-unknown-note', THEME.slate500, '400'));
+      if (r.blockedReason) fr.appendChild(subNote(r.blockedReason, 'demo-cant-post', THEME.amber));
+      row.appendChild(fr);
+
+      // athena column: choosing it leaves athena's value alone (D-364).
+      var ath;
+      if (r.editable) {
+        ath = el('div', 'demo-ath');
+        css(ath, { minWidth: '0' });
+        refs.ath = sourceRadio(model, r, 'existing', athValue, r.differs || !!cf, !off);
+        ath.appendChild(refs.ath.wrap);
+      } else {
+        ath = valueCell(athValue, { cls: 'demo-ath', mono: r.mono, highlight: r.differs || !!cf });
+      }
+      if (marks[r.key] === 'saved') ath.appendChild(subNote(M2_COPY.saved, 'demo-saved', '#047857'));
+      if (marks[r.key] === 'notSaved') ath.appendChild(subNote(M2_COPY.notSaved, 'demo-not-saved', '#b91c1c'));
+      if (notes[r.key]) ath.appendChild(subNote(notes[r.key], 'demo-live-note', THEME.slate500, '400'));
+      if (cf) ath.appendChild(conflictBox(r, cf));
+      row.appendChild(ath);
+
+      // Custom column (D-365): typed boxes or athena's own pick list.
+      var cu = el('div', 'demo-custom-cell');
+      css(cu, { minWidth: '0' });
+      if (r.custom) drawCustom(cu, r, refs, off);
+      row.appendChild(cu);
+      syncRow(refs, r);
+      return row;
+    }
+
+    function drawCustom(cu, r, refs, off) {
+      var def = r.custom;
+      var multi = def.kind === 'parts' || def.kind === 'multi';
+      var wrap = el('div', 'demo-custom');
+      css(wrap, { display: 'flex', alignItems: multi ? 'flex-start' : 'center', gap: '6px', fontSize: '12px', color: THEME.slate900, minWidth: '0' });
+      var radio = cmpCustomRadio('demo-choice-' + r.key, r.reviewLabel, multi);
+      radio.className = 'demo-choice demo-custom-radio';
+      radio.setAttribute('data-m2-focus', r.key + ':custom');
+      radio.checked = r.choice === 'custom';
+      if (off) radio.disabled = true;
+      radio.addEventListener('change', function () {
+        if (!radio.checked) return;
+        if (r.choice !== 'custom') st.prevChoice[r.key] = r.choice;
+        st.choice[r.key] = 'custom';
+        draw();
+      });
+      wrap.appendChild(radio);
+      refs.custom = radio;
+      refs.inputs = [];
+      var inputStyles = cmpInputStyles();
+      var hintId = 'demo-hint-' + r.key;
+      var entry;
+      if (def.kind === 'multi') {
+        entry = el('div', 'demo-custom-multi');
+        entry.setAttribute('role', 'group');
+        entry.setAttribute('aria-label', r.reviewLabel + ' custom values');
+        css(entry, { border: '1px solid ' + THEME.borderInput, borderRadius: '6px', padding: '4px 6px', maxHeight: '112px', overflowY: 'auto', width: '100%', minWidth: '0', boxSizing: 'border-box', background: '#fff' });
+        var picked = Array.isArray(r.customValue) ? r.customValue : [];
+        var boxes = [];
+        def.options.forEach(function (o) {
+          var lab = document.createElement('label');
+          css(lab, { display: 'flex', alignItems: 'center', gap: '5px', fontSize: '12px', padding: '1px 0', cursor: off ? 'default' : 'pointer' });
+          var cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.className = 'demo-custom-option';
+          cb.value = o.value;
+          cb.checked = picked.indexOf(o.value) !== -1;
+          cb.setAttribute('data-m2-focus', r.key + ':' + o.value);
+          if (off) cb.disabled = true;
+          css(cb, { accentColor: THEME.navy, margin: '0', flex: 'none' });
+          cb.addEventListener('change', function () {
+            customChanged(r, boxes.filter(function (b) { return b.checked; }).map(function (b) { return b.value; }));
+            refresh(r.key);
+          });
+          boxes.push(cb);
+          lab.appendChild(cb);
+          lab.appendChild(el('span', null, o.label));
+          entry.appendChild(lab);
+        });
+        refs.inputs.push({ input: entry, part: null });
+      } else if (def.kind === 'pick') {
+        entry = document.createElement('select');
+        entry.className = 'demo-custom-input demo-custom-pick';
+        entry.setAttribute('data-m2-focus', r.key + ':pick');
+        entry.setAttribute('aria-label', r.reviewLabel + ' custom value');
+        css(entry, inputStyles);
+        var none = document.createElement('option');
+        none.value = '';
+        none.textContent = 'Choose…';
+        entry.appendChild(none);
+        def.options.forEach(function (o) {
+          var op = document.createElement('option');
+          op.value = o.value;
+          op.textContent = o.label;
+          entry.appendChild(op);
+        });
+        entry.value = m2Blank(r.customValue) ? '' : r.customValue;
+        if (off) entry.disabled = true;
+        entry.addEventListener('change', function () {
+          customChanged(r, entry.value || null);
+          draw();
+        });
+        refs.inputs.push({ input: entry, part: null });
+      } else if (multi) {
+        entry = el('div', 'demo-custom-parts');
+        css(entry, { display: 'flex', flexDirection: 'column', gap: '4px', width: '100%', minWidth: '0' });
+        var cur = r.customValue || {};
+        def.parts.forEach(function (pt) {
+          var pi = document.createElement('input');
+          pi.type = 'text';
+          pi.className = 'demo-custom-input';
+          pi.setAttribute('data-part', pt.key);
+          pi.setAttribute('data-m2-focus', r.key + ':' + pt.key);
+          pi.placeholder = pt.short + (pt.required ? '' : ' (optional)');
+          pi.setAttribute('aria-label', r.reviewLabel + ' custom ' + pt.short.toLowerCase());
+          pi.autocomplete = 'off';
+          css(pi, inputStyles);
+          pi.value = cur[pt.key] || '';
+          if (off) pi.disabled = true;
+          pi.addEventListener('input', function () {
+            var v = {};
+            refs.inputs.forEach(function (x) { v[x.part.key] = x.input.value; });
+            customChanged(r, v);
+            refresh(r.key);
+          });
+          entry.appendChild(pi);
+          refs.inputs.push({ input: pi, part: pt });
+        });
+      } else {
+        entry = document.createElement('input');
+        entry.type = 'text';
+        entry.className = 'demo-custom-input';
+        entry.setAttribute('data-m2-focus', r.key + ':text');
+        entry.placeholder = def.placeholder;
+        if (def.inputMode) entry.inputMode = def.inputMode;
+        entry.autocomplete = 'off';
+        entry.setAttribute('aria-label', r.reviewLabel + ' custom value');
+        css(entry, inputStyles);
+        // ST-E5 (Craig, 2026-12-06): the Custom SSN box stays masked while
+        // staff type, with an explicit Show / Hide control. The comparison
+        // columns still show the full SSN (D-81, D-324).
+        if (def.mask) {
+          entry.id = 'demo-custom-' + r.key;
+          entry.type = st.reveal[r.key] ? 'text' : 'password';
+          entry.autocomplete = 'new-password';
+          entry.spellcheck = false;
+        }
+        entry.value = r.customValue || '';
+        if (off) entry.disabled = true;
+        entry.addEventListener('input', function () {
+          customChanged(r, entry.value);
+          refresh(r.key);
+        });
+        // A valid phone / SSN takes its usual format when staff leave the box.
+        entry.addEventListener('blur', function () {
+          if (!def.normalize || m2Blank(entry.value) || def.validate(entry.value)) return;
+          var f = def.normalize(entry.value);
+          if (f === entry.value) return;
+          entry.value = f;
+          customChanged(r, f);
+          refresh(r.key);
+        });
+        refs.inputs.push({ input: entry, part: null });
+      }
+      refs.inputs.forEach(function (x) { x.input.setAttribute('aria-describedby', hintId); });
+      wrap.appendChild(entry);
+      if (def.mask && def.kind === 'text') {
+        var shown = !!st.reveal[r.key];
+        var rv = document.createElement('button');
+        rv.type = 'button';
+        rv.className = 'demo-ssn-reveal';
+        rv.textContent = shown ? 'Hide' : 'Show';
+        rv.setAttribute('aria-pressed', shown ? 'true' : 'false');
+        rv.setAttribute('aria-label', (shown ? 'Hide ' : 'Show ') + r.reviewLabel);
+        rv.setAttribute('aria-controls', entry.id);
+        rv.setAttribute('data-m2-focus', r.key + ':reveal');
+        css(rv, { flex: 'none', background: 'none', border: 'none', padding: '2px 4px', fontSize: '12px', fontWeight: '600', color: THEME.navy, cursor: off ? 'default' : 'pointer', textDecoration: 'underline' });
+        if (off) rv.disabled = true;
+        rv.addEventListener('click', function () {
+          var now = !st.reveal[r.key];
+          st.reveal[r.key] = now;
+          entry.type = now ? 'text' : 'password';
+          rv.textContent = now ? 'Hide' : 'Show';
+          rv.setAttribute('aria-pressed', now ? 'true' : 'false');
+          rv.setAttribute('aria-label', (now ? 'Hide ' : 'Show ') + r.reviewLabel);
+        });
+        wrap.appendChild(rv);
+        refs.reveal = rv;
+      }
+      cu.appendChild(wrap);
+      var hint = el('div', 'demo-hint');
+      hint.id = hintId;
+      hint.setAttribute('aria-live', 'polite');
+      css(hint, { fontSize: '11.5px', fontWeight: '600', color: '#b91c1c', marginTop: '3px', paddingLeft: '19px' });
+      cu.appendChild(hint);
+      refs.hint = hint;
+    }
+
+    // Typing picks Custom; clearing it returns to the radio staff had before
+    // (as on the insurance tabs). Typed values are never logged.
+    function customChanged(r, value) {
+      var filled = r.custom.filled(value);
+      st.custom[r.key] = filled ? value : null;
+      var cur = Object.prototype.hasOwnProperty.call(st.choice, r.key) ? st.choice[r.key] : r.defaultChoice;
+      if (filled) {
+        if (cur !== 'custom') st.prevChoice[r.key] = cur;
+        st.choice[r.key] = 'custom';
+      } else if (cur === 'custom') {
+        st.choice[r.key] = st.prevChoice[r.key] || r.defaultChoice;
+      }
+    }
+
+    // Re-derives one row and the footer in place, so typing keeps focus.
+    function refresh(key) {
+      if (!alive || view !== 'compare') return;
+      var model = m2Model(p, st);
+      if (model.panel) { draw(); return; }
+      var r = model.rows.filter(function (x) { return x.key === key; })[0];
+      var refs = rowEls[key];
+      if (r && refs) { refs.r = r; syncRow(refs, r); }
+      compareFooter(model);
+    }
+
+    // Radios, row attributes, the hint and the red border (D-368).
+    function syncRow(refs, r) {
+      var row = refs.row;
+      row.setAttribute('data-choice', r.editable ? r.choice : '');
+      row.setAttribute('data-delta', r.delta ? '1' : '0');
+      row.setAttribute('data-invalid', r.hint ? '1' : '0');
+      if (refs.fr) refs.fr.radio.checked = r.choice === 'frhc';
+      if (refs.ath) refs.ath.radio.checked = r.choice === 'existing';
+      if (refs.custom) refs.custom.checked = r.choice === 'custom';
+      if (!refs.inputs) return;
+      var missing = r.hint && r.custom.kind === 'parts'
+        ? refs.inputs.filter(function (x) { return x.part.required && m2Blank(x.input.value); })
+        : [];
+      refs.inputs.forEach(function (x) {
+        var bad = !!r.hint && (missing.length ? missing.indexOf(x) !== -1 : true);
+        x.input.style.borderColor = bad ? '#b91c1c' : THEME.borderInput;
+        if (bad) x.input.setAttribute('aria-invalid', 'true'); else x.input.removeAttribute('aria-invalid');
+      });
+      refs.hint.textContent = r.hint || '';
+      refs.hint.style.display = r.hint ? 'block' : 'none';
+    }
+
+    // 2b-2 / D-341: "athena now has …" with Post mine / Keep athena's.
+    // "Post mine" is the row's chosen value — FrontRunner or Custom (D-364).
+    function conflictBox(r, cf) {
+      var box = el('div', 'demo-conflict');
+      css(box, { background: THEME.amberBg, border: '1px solid rgba(180, 83, 9, 0.35)', borderRadius: '8px', padding: '8px 10px', marginTop: '6px' });
+      var t = el('div', 'demo-conflict-text', M2_COPY.athenaNowHas(cf.value));
+      css(t, { color: THEME.amber, fontWeight: '700', fontSize: '12px', marginBottom: '6px', overflowWrap: 'anywhere' });
+      box.appendChild(t);
+      var btns = el('div');
+      css(btns, { display: 'flex', gap: '6px', flexWrap: 'wrap' });
+      var mine = m2SmallButton(M2_COPY.postMine, 'demo-post-mine', cf.decision === 'mine' ? null : 'outline');
+      var keep = m2SmallButton(M2_COPY.keepAthena, 'demo-keep-athena', cf.decision === 'keep' ? null : 'outline');
+      mine.setAttribute('aria-pressed', cf.decision === 'mine' ? 'true' : 'false');
+      keep.setAttribute('aria-pressed', cf.decision === 'keep' ? 'true' : 'false');
+      mine.addEventListener('click', function () { cf.decision = 'mine'; st.choice[r.key] = cf.mineChoice; draw(); });
+      keep.addEventListener('click', function () { cf.decision = 'keep'; st.choice[r.key] = 'existing'; draw(); });
+      btns.appendChild(mine);
+      btns.appendChild(keep);
+      box.appendChild(btns);
+      return box;
+    }
+
+    // The value a row posts: Custom, or FrontRunner (with the phone pick).
+    function needsPhonePick(r) { return r.choice === 'frhc' && !!r.phoneChoices; }
+    function pickOf(r) { return r.choice === 'custom' ? r.customValue : (needsPhonePick(r) ? phonePick[r.key] : undefined); }
+    function newDisplayOf(r, v) { return r.choice === 'custom' ? r.custom.display(v) : r.newDisplay(v); }
+    function writesOf(r, v) { return r.choice === 'custom' ? r.custom.writes(v) : r.writes(v); }
+    function wireOf(r, v) {
+      if (r.choice === 'custom') return r.custom.wire(v);
+      return r.wire ? r.wire(v) : null;
+    }
+
+    // ---- Review step (old → new; D-88, D-349) ------------------------------------
+    function reviewItems(model) {
+      return model.included;
+    }
+    function drawReview(model) {
+      var h = el('div', 'demo-review-head', M2_COPY.review);
+      css(h, { fontFamily: THEME.headingFont, fontSize: '14px', fontWeight: '700', color: THEME.slate900, margin: '2px 0 10px' });
+      panel.appendChild(h);
+      if (saving) {
+        var s = el('div', 'demo-saving', saving.text);
+        s.setAttribute('role', 'status');
+        s.setAttribute('aria-live', 'polite');
+        css(s, { fontSize: '13px', color: THEME.slate500, fontStyle: 'italic', marginBottom: '10px' });
+        panel.appendChild(s);
+      }
+      // 2e: the inactive confirm is the only confirmation (D-157). Deleted
+      // never reaches here (Post is off), so it never offers this.
+      if (model.recordState && model.recordState.inactive) {
+        panel.appendChild(m2Banner('warning', M2_COPY.inactiveConfirm, 'demo-inactive-confirm'));
+      }
+      var list = el('div', 'demo-review-list');
+      css(list, { border: '1px solid ' + THEME.border, borderRadius: '10px', padding: '4px 12px', marginBottom: '10px' });
+      var selfIncluded = false;
+      var ssnInReview = false;
+      model.included.forEach(function (r, i) {
+        var item = el('div', 'demo-review-item');
+        item.setAttribute('data-row-key', r.key);
+        css(item, { display: 'grid', gridTemplateColumns: '120px minmax(0, 1fr)', gap: '8px', padding: '9px 0',
+          borderBottom: i === model.included.length - 1 ? 'none' : '1px solid ' + THEME.borderSoft });
+        var lab = el('span', null, r.reviewLabel);
+        css(lab, { fontSize: '12px', color: THEME.slate500, minWidth: '0', overflowWrap: 'break-word' });
+        item.appendChild(lab);
+        var right = el('div');
+        css(right, { fontSize: '12px', color: THEME.slate900, minWidth: '0', overflowWrap: 'anywhere' });
+        var chosen = pickOf(r);
+        item.setAttribute('data-choice', r.choice);
+        var oldNew = el('div', 'demo-old-new');
+        var oldEl = el('span', 'demo-old', Array.isArray(r.ath) ? r.ath.join(', ') : r.ath);
+        css(oldEl, { textDecoration: 'line-through', color: THEME.slate500 });
+        var arrow = el('span', null, '→');
+        css(arrow, { color: THEME.slate500, margin: '0 6px' });
+        var nd = newDisplayOf(r, chosen);
+        var newEl = el('span', 'demo-new', Array.isArray(nd) ? nd.join(', ') : nd);
+        css(newEl, { fontWeight: '600' });
+        if (r.mono) { css(oldEl, { fontFamily: THEME.mono }); css(newEl, { fontFamily: THEME.mono }); }
+        oldNew.appendChild(oldEl); oldNew.appendChild(arrow); oldNew.appendChild(newEl);
+        // No phone matched: none pre-selected; staff pick one (D-162). Staff
+        // who want athena's or a Custom phone Cancel and change the row (D-369).
+        right.appendChild(oldNew);
+        if (needsPhonePick(r)) {
+          var radios = el('div', 'demo-phone-choices');
+          css(radios, { display: 'flex', flexWrap: 'wrap', gap: '4px 14px', marginTop: '6px' });
+          r.phoneChoices.forEach(function (ch) {
+            var lab2 = document.createElement('label');
+            css(lab2, { display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px', cursor: 'pointer' });
+            var rb = document.createElement('input');
+            rb.type = 'radio';
+            rb.name = 'demo-phone-' + r.key;
+            rb.className = 'demo-phone-choice';
+            rb.value = ch.value;
+            rb.checked = phonePick[r.key] === ch.value;
+            rb.disabled = !!saving;
+            css(rb, { accentColor: THEME.navy, margin: '0' });
+            rb.addEventListener('change', function () { phonePick[r.key] = ch.value; draw(); });
+            lab2.appendChild(rb);
+            lab2.appendChild(el('span', null, ch.label + ' ' + ch.value));
+            radios.appendChild(lab2);
+          });
+          right.appendChild(radios);
+        }
+        if (r.selfOnly) selfIncluded = true;
+        if (r.key === 'ssn') ssnInReview = true;
+        item.appendChild(right);
+        list.appendChild(item);
+      });
+      panel.appendChild(list);
+      if (selfIncluded) {
+        var note = el('div', 'demo-self-note', M2_COPY.selfNote);
+        css(note, { background: THEME.infoBg, color: THEME.infoFg, border: '1px solid ' + THEME.infoBorder, borderRadius: '8px', padding: '8px 12px', fontSize: '12.5px', marginBottom: '10px' });
+        panel.appendChild(note);
+      }
+      // SSN shows in full on the review, and that display is audited (D-88, D-83).
+      if (ssnInReview && !saving) m2AuditSsn(p.id, 'review');
+
+      var items = reviewItems(model);
+      // The FrontRunner choice still needs the Home/Work/Mobile pick; Custom
+      // or athena does not (D-162, D-354).
+      var pending = items.some(function (r) { return needsPhonePick(r) && !phonePick[r.key]; });
+      var reason = '';
+      if (!saving) {
+        if (pending) reason = M2_COPY.pickPhone;
+        else if (!items.length) reason = M2_COPY.noChanges;
+      }
+      drawFooter({
+        linkText: M2_COPY.cancel,
+        linkDisabled: !!saving,
+        // Cancel sends nothing and keeps staff's choices (D-161).
+        onLink: function () { view = 'compare'; draw(); },
+        reason: reason,
+        primary: {
+          text: M2_COPY.confirm, cls: 'demo-confirm',
+          enabled: !saving && !pending && items.length > 0,
+          onClick: function () { onConfirm(model, items); },
+        },
+      });
+    }
+
+    // ---- Confirm → re-read → (conflict | send) ------------------------------------
+    function onConfirm(model, items) {
+      var c31 = openC31;
+      saving = { text: M2_COPY.saving };
+      postRunActive = true;
+      draw();
+      // Not a UI timer: once Confirm is pressed the post is confirmed, and a
+      // patient switch from here on lets it finish in the background (D-53).
+      setTimeout(function () {
+        // D-341: the re-read before anything is sent.
+        if (c31 && c31.athenaChangedSinceRead && !st.changeSeen) {
+          st.changeSeen = true;
+          var found = {};
+          items.forEach(function (r) {
+            if (Object.prototype.hasOwnProperty.call(c31.athenaChangedSinceRead, r.key)) {
+              var v = c31.athenaChangedSinceRead[r.key];
+              found[r.key] = { old: r.ath, value: v, decision: 'mine', mineChoice: r.choice };
+              // athena now holds the new value; the column shows it from here on.
+              st.external.push({ key: r.key, writes: r.writes().map(function (w) { return { path: w.path, value: v }; }) });
+            }
+          });
+          if (Object.keys(found).length) {
+            // Nothing posts until staff choose; if the modal closed
+            // meanwhile, nothing posts at all.
+            if (!alive) return;
+            saving = null;
+            postRunActive = false;
+            conflicts = found;
+            outcome = null;
+            view = 'conflict';
+            draw();
+            return;
+          }
+        }
+        send(model, items);
+      }, CIO_TIMING.rereadMs);
+    }
+
+    function send(model, items) {
+      // The patient this modal opened for — never re-read here: the re-read
+      // timer can fire after a patient switch (D-53).
+      var c31 = openC31;
+      var runPatientId = openPatientId;
+      var chosen = items.map(function (r) { return { row: r, value: pickOf(r) }; });
+      saving = { text: M2_COPY.saving };
+      postRunActive = true;
+      draw();
+      var settled = false;
+      function here() { return alive && !!(currentAthenaContext && currentAthenaContext.patientId === runPatientId); }
+      // D-350: at 20 s the status becomes "athena didn't confirm — checking what was saved".
+      var unconfirmedTimer = setTimeout(function () {
+        if (!settled && here()) { saving = { text: M2_COPY.unconfirmed }; draw(); }
+      }, CIO_TIMING.cutoffMs);
+      function settle(kind, results) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(unconfirmedTimer);
+        // athena now holds what it saved — whether or not anyone is watching.
+        var saved = results.filter(function (it) { return it.ok; });
+        saved.forEach(function (it) { store.applied.push({ key: it.row.key, writes: writesOf(it.row, it.value) }); });
+        if (!here()) {
+          // D-53: staff switched patients (the modal closed). Record the
+          // outcome for the next open of THIS patient; touch nothing else.
+          store.lastPost = kind === 'unreachable' ? null : {
+            allSaved: saved.length === results.length,
+            notSaved: results.filter(function (it) { return !it.ok; }).map(function (it) { return it.row.key; }),
+          };
+          return;
+        }
+        postRunActive = false;
+        saving = null;
+        marks = {};
+        notes = {};
+        results.forEach(function (it) {
+          marks[it.row.key] = it.ok ? 'saved' : 'notSaved';
+          if (it.note) notes[it.row.key] = it.note;
+        });
+        outcome = kind === 'refused' ? 'refused' : (kind === 'unreachable' ? 'unreachable' : null);
+        // Nothing was saved when athena couldn't be reached: staff's choices
+        // stay (D-215). Saved rows now match athena and go back to athena;
+        // unsaved rows keep staff's choice and Custom value (D-77).
+        results.forEach(function (it) {
+          if (!it.ok) return;
+          st.choice[it.row.key] = 'existing';
+          delete st.custom[it.row.key];
+          delete st.prevChoice[it.row.key];
+        });
+        if (kind === 'unreachable') marks = {};
+        view = 'compare';
+        if (saved.length) {
+          postModalCloseNotify = function () {
+            if (!currentAthenaContext || currentAthenaContext.patientId !== runPatientId) return;
+            try { window.AthenaMessaging.notifyPatientDataChange({ athenaPatientId: runPatientId, postedAppointments: [] }); } catch (e) { /* no-op */ }
+            if (typeof opts.onPostComplete === 'function') opts.onPostComplete();
+          };
+        }
+        draw();
+      }
+      // Scenario patients: simulated, never sent.
+      if (c31) {
+        var oc = c31.postOutcome || { kind: 'saved' };
+        var notSavedKeys = oc.notSaved || [];
+        var results = function (allFail) {
+          return chosen.map(function (c) { return { row: c.row, value: c.value, ok: !allFail && notSavedKeys.indexOf(c.row.key) === -1 }; });
+        };
+        if (oc.kind === 'unconfirmed') {
+          // D-215: sent, no answer. At 20 s the status says so; the re-read
+          // then settles each field (D-216). Never retried on its own.
+          setTimeout(function () { settle('done', results(false)); }, CIO_TIMING.cutoffMs + (oc.checkMs || 1500));
+          return;
+        }
+        setTimeout(function () {
+          if (oc.kind === 'unreachable') settle('unreachable', results(true));
+          else if (oc.kind === 'refused') settle('refused', results(true));
+          else settle('done', results(false));
+        }, c31.postDelayMs || 500);
+        return;
+      }
+      // Everyone else: the EXISTING live lane for the wired fields.
+      var fields = {};
+      var wired = [];
+      chosen.forEach(function (c) {
+        var w = wireOf(c.row, c.value);
+        if (w && Object.keys(w).length) {
+          Object.keys(w).forEach(function (k) { fields[k] = w[k]; });
+          wired.push(c);
+        }
+      });
+      function simulated() {
+        setTimeout(function () {
+          settle('done', chosen.map(function (c) { return { row: c.row, value: c.value, ok: true }; }));
+        }, 500);
+      }
+      if (!wired.length) { simulated(); return; }
+      fetch('/api/patient/demographics', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fields: fields }),
+      })
+        .then(function (res) {
+          return res.json().catch(function () { return {}; }).then(function (body) { return { status: res.status, body: body }; });
+        })
+        .then(function (r) {
+          if (r.status === 409 && r.body && r.body.error === 'live_lane_not_configured') { simulated(); return; }
+          if (r.status === 200 && r.body && r.body.posted) {
+            var skipped = (r.body.skippedFields || []).map(function (sk) { return sk.field; });
+            settle('done', chosen.map(function (c) {
+              var isWired = wired.indexOf(c) !== -1;
+              var w = isWired ? wireOf(c.row, c.value) : null;
+              var dropped = w && Object.keys(w).some(function (k) { return skipped.indexOf(k) !== -1; });
+              return { row: c.row, value: c.value, ok: isWired && !dropped,
+                note: isWired ? null : 'Not sent — no live write for this field yet.' };
+            }));
+            return;
+          }
+          // D-226: refused; athena's own error text is not shown.
+          settle('refused', chosen.map(function (c) { return { row: c.row, value: c.value, ok: false }; }));
+        })
+        .catch(function () {
+          settle('unreachable', chosen.map(function (c) { return { row: c.row, value: c.value, ok: false }; }));
+        });
+    }
+
+    // ---- Prototype-only state switcher ----------------------------------------------
+    // Demo boots only — never in a real athena launch (a reload there would
+    // drop the SMART session).
+    function m2PrototypeBar() {
+      var catalog = currentC31Catalog || [];
+      if (!catalog.length || isAthenaSourceContext(currentAthenaContext)) return null;
+      var bar = el('div', 'demo-prototype-bar');
+      css(bar, {
+        display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px', padding: '8px 10px',
+        marginBottom: '12px', borderRadius: '8px', border: '1px dashed ' + THEME.borderInput, background: THEME.inset,
+      });
+      var lab = el('label', null, 'Prototype state');
+      css(lab, { fontSize: '12px', fontWeight: '600', color: THEME.slate500 });
+      var sel = document.createElement('select');
+      sel.className = 'demo-state-switcher';
+      sel.id = 'demo-state-switcher';
+      lab.setAttribute('for', sel.id);
+      css(sel, { fontSize: '12px', fontFamily: 'inherit', padding: '4px 6px', borderRadius: '8px', border: '1px solid ' + THEME.borderInput, maxWidth: '100%', minWidth: '0', flex: '1 1 200px' });
+      var dflt = document.createElement('option');
+      dflt.value = '';
+      dflt.textContent = 'Default demo patient (no scenario)';
+      sel.appendChild(dflt);
+      var groups = {};
+      catalog.forEach(function (sc) {
+        if (!groups[sc.group]) {
+          groups[sc.group] = document.createElement('optgroup');
+          groups[sc.group].label = sc.group;
+          sel.appendChild(groups[sc.group]);
+        }
+        var o = document.createElement('option');
+        o.value = sc.id;
+        o.textContent = sc.label + ' (' + sc.id + ')';
+        groups[sc.group].appendChild(o);
+      });
+      sel.value = currentC31 ? currentC31.scenarioId : '';
+      var last4 = document.createElement('label');
+      css(last4, { display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px', color: THEME.slate500 });
+      var l4 = document.createElement('input');
+      l4.type = 'checkbox';
+      l4.className = 'demo-ssn-last4';
+      try { l4.checked = new URLSearchParams(window.location.search).get('ssn') === 'last4'; } catch (e) { /* no-op */ }
+      css(l4, { accentColor: THEME.navy, margin: '0' });
+      last4.appendChild(l4);
+      last4.appendChild(el('span', null, 'NextGen SSN last 4 (?ssn=last4)'));
+      var openBtn = m2SmallButton('Open', 'demo-switcher-open', 'outline');
+      openBtn.title = 'Reloads the prototype as the chosen patient.';
+      openBtn.addEventListener('click', function () {
+        var params = new URLSearchParams(window.location.search);
+        if (sel.value) params.set('patientId', sel.value); else params.delete('patientId');
+        if (l4.checked) params.set('ssn', 'last4'); else params.delete('ssn');
+        window.location.search = params.toString();
+      });
+      // Prototype shortcut (2b-3): the product RELAUNCHES on a patient switch
+      // (D-43); this sends athena's patientContextChanged message instead, so
+      // a post still running keeps going and its outcome can be watched.
+      var swBtn = m2SmallButton('Switch without reload', 'demo-switcher-switch', 'outline');
+      swBtn.title = 'Prototype shortcut: in the product a patient switch relaunches the app and closes Demographics (D-43). '
+        + 'This switches without a reload so a post that is still finishing can be watched in the background.';
+      swBtn.addEventListener('click', function () {
+        window.dispatchEvent(new MessageEvent('message', {
+          data: { messageType: 'patientContextChanged', patientid: sel.value || 'P-100242' },
+          origin: 'https://demo.athenahealth.com',
+        }));
+      });
+      bar.appendChild(lab);
+      bar.appendChild(sel);
+      bar.appendChild(last4);
+      bar.appendChild(openBtn);
+      bar.appendChild(swBtn);
+      return bar;
+    }
+
+    startRead();
+  }
+
+  // 2e banners and the post outcome lines: today's notice style, text only
+  // (D-353). Tighter bottom margin than cioNotice's 12px, as in the mock.
+  function m2Banner(kind, text, cls) {
+    var n = cioNotice(kind, text);
+    n.className = n.className + ' demo-banner' + (cls ? ' ' + cls : '');
+    n.setAttribute('data-banner-kind', kind);
+    css(n, { marginBottom: '8px', padding: '8px 12px', fontSize: '12.5px' });
+    return n;
   }
 
   // 27A: buildBalanceDefs + the scoped "Balance Data" modal were REMOVED — the
@@ -2069,284 +4883,476 @@
   // server payload's balance block is intentionally untouched (not in scope).
 
   // ===========================================================================
-  // Step 25B: Appointments — data model + profile card (replaces the encounter
-  // banner as the Appointment tab's primary surface).
+  // Step 25B, reworked by CHANGE-INSURANCE-ORDER (2026-11-14; C-08, D-95,
+  // D-177, D-180): Appointments — data model + profile card.
   // ---------------------------------------------------------------------------
-  // Two honest sources, one working copy:
-  //   - APPOINTMENTS_DATAVIEW_SEED simulates athena's NIGHTLY DATAVIEW batch
-  //     feed — possibly stale, stamped "as of {yesterday}".
-  //   - "Refresh from athena" simulates the live
-  //     GET /patients/{patientid}/appointments — a SUPERSET of the dataview
-  //     (a same-day walk-in the overnight feed could not contain).
-  // The working copy follows the claims/24D1 pattern: frozen seed -> mutable
-  // copy, re-seeded (and the live flag reset) on a DIFFERENT-patient context
-  // change. Member IDs reuse the patient's real mock ids where the payer
-  // matches (BCBS of Texas, Aetna) and are mock values otherwise. Dates
-  // reconcile with the existing mock record: APT-88843 is the current
-  // encounter (E-558843, 2026-06-03), APT-71022 matches lastVisit
-  // (2026-03-01), APT-90177 matches nextAppointment (2026-09-02).
+  // Appointments are LIVE ONLY: one multiple-department read from athena, with
+  // each appointment's insurance carried on the list itself (D-180). There is
+  // no nightly or "as of yesterday" feed any more (the 25B dataview is
+  // superseded). The prototype simulates athena with a per-patient store:
+  //   - ATHENA_APPT_STORE[athena patient id] is "what athena holds" for that
+  //     patient. It survives a patient switch, so a run that finishes while
+  //     another patient is open lands there and shows when the first patient
+  //     is opened again (D-53).
+  //   - APPOINTMENTS is the panel's last live read of that store (the working
+  //     copy every surface renders from). A different patient always reads
+  //     fresh (D-96); the previous patient's list is never shown.
+  // The walk-in (APT-93110) is booked in athena AFTER the launch read, so the
+  // first "Refresh from athena" picks it up. That keeps a same-patient refresh
+  // visibly different from a re-seed.
+  // Insurance on an appointment is a POINTER to one of the patient's policies:
+  // athena insurance ID + the payer and member ID shown beside it (PST-05).
+  // Member IDs reuse the patient's mock ids where the payer matches. Dates of
+  // the original five rows reconcile with the mock record (APT-88843 is the
+  // current encounter E-558843; APT-71022 = lastVisit; APT-90177 =
+  // nextAppointment). The CIO rows are dated relative to today so the window
+  // (12 months back to 12 ahead, D-178) always has upcoming visits.
   // ===========================================================================
-  var APPT_BCBS = Object.freeze({ payer: 'Blue Cross Blue Shield of Texas', memberId: 'XJT884512903' });
-  var APPT_AETNA = Object.freeze({ payer: 'Aetna', memberId: 'W2049913' });
+  var APPT_BCBS = Object.freeze({ insuranceId: 'INS-5001', payer: 'Blue Cross Blue Shield of Texas', memberId: 'XJT884512903' });
+  var APPT_AETNA = Object.freeze({ insuranceId: 'INS-5002', payer: 'Aetna', memberId: 'W2049913' });
+  // A policy that ended in 2025: still on an old completed appointment, never
+  // one of the patient's active policies.
+  var APPT_HUMANA = Object.freeze({ insuranceId: 'INS-4870', payer: 'Humana', memberId: 'H558204417' });
 
-  var APPOINTMENTS_DATAVIEW_SEED = Object.freeze([
-    {
-      id: 'APT-62910', encounterId: null, date: '2025-12-10', time: '2:15 PM',
-      type: 'Follow Up', provider: 'Dr. Marcus Bell, MD', department: 'Endocrinology',
-      location: 'Austin Central Clinic \u2014 Suite 340', status: 'Completed',
-      primary: { payer: 'Humana', memberId: 'H558204417' }, secondary: null,
-    },
-    {
-      id: 'APT-71022', encounterId: null, date: '2026-03-01', time: '9:00 AM',
-      type: 'Office Visit', provider: 'Dr. Rachel Nguyen, MD', department: 'Internal Medicine',
-      location: 'Austin Central Clinic \u2014 Suite 210', status: 'Completed',
-      primary: APPT_BCBS, secondary: APPT_AETNA,
-    },
-    {
-      id: 'APT-77450', encounterId: null, date: '2026-04-17', time: '3:30 PM',
-      type: 'Telehealth Follow Up', provider: 'Dr. Marcus Bell, MD', department: 'Endocrinology',
-      location: 'Telehealth', status: 'Cancelled',
-      primary: APPT_BCBS, secondary: APPT_AETNA,
-    },
-    {
-      // The CURRENT encounter's appointment — matched to the launch encounter
-      // by encounterId (E-558843), which drives the card's "Current" highlight
-      // and the Post Data tab's pre-check.
-      id: 'APT-88843', encounterId: 'E-558843', date: '2026-06-03', time: '10:30 AM',
-      type: 'Office Visit', provider: 'Dr. Rachel Nguyen, MD', department: 'Internal Medicine',
-      location: 'Austin Central Clinic \u2014 Suite 210', status: 'Checked In',
-      primary: APPT_BCBS, secondary: APPT_AETNA,
-    },
-    {
-      id: 'APT-90177', encounterId: null, date: '2026-09-02', time: '11:00 AM',
-      type: 'Office Visit', provider: 'Dr. Rachel Nguyen, MD', department: 'Internal Medicine',
-      location: 'Austin Central Clinic \u2014 Suite 210', status: 'Scheduled',
-      primary: APPT_BCBS, secondary: APPT_AETNA,
-    },
-  ]);
-
-  function appointmentsFromSeed() {
-    // Deep copy — 25C/25D will mutate working rows (statuses, applied insurance).
-    return JSON.parse(JSON.stringify(APPOINTMENTS_DATAVIEW_SEED));
+  // The patient's policies (C-04 coverage read, mock) — each with its athena
+  // insurance ID and its LAST ELIGIBILITY RESULT (null = never checked).
+  // Kept apart from currentPatient.insurance on purpose: the Member
+  // Eligibility card derives its packages from every key there, so a third
+  // policy in that object would add a package. Synthetic data only.
+  function cioPoliciesSeed() {
+    return [
+      { insuranceId: 'INS-5001', payer: 'Blue Cross Blue Shield of Texas', planName: 'BlueChoice PPO',
+        memberId: 'XJT884512903', active: true, lastEligibility: { result: 'Active', date: addDaysIso(rtvToday(), -3) } },
+      { insuranceId: 'INS-5002', payer: 'Aetna', planName: 'Aetna Choice POS II',
+        memberId: 'W2049913', active: true, lastEligibility: { result: 'Not Found', date: addDaysIso(rtvToday(), -40) } },
+      { insuranceId: 'INS-5003', payer: 'Cigna', planName: 'Open Access Plus',
+        memberId: 'U7781204455', active: true, lastEligibility: null },
+    ];
   }
-  var APPOINTMENTS = appointmentsFromSeed();
-  // True once "Refresh from athena" has replaced the dataview with the live
-  // set for THIS patient; reset on patient switch (the dataview is what a
-  // fresh launch would have on hand).
-  var appointmentsRefreshedFromAthena = false;
+  // The seed plus what the Insurance modal changed this session: policies it
+  // created join the list, policies it cancelled leave it (merged 2026-11-15).
+  function cioAllPolicies() {
+    var all = cioPoliciesSeed();
+    if (cioDemoMode() === 'one-insurance') all = all.slice(0, 1);
+    return all.concat(INS_POLICIES_CREATED.map(cloneJson));
+  }
+  function cioActivePolicies() {
+    return cioAllPolicies().filter(function (pol) { return pol.active && !INS_POLICIES_GONE[pol.insuranceId]; });
+  }
+  function cioPolicyById(id) {
+    var found = null;
+    cioAllPolicies().forEach(function (pol) { if (pol.insuranceId === id) found = pol; });
+    return found;
+  }
+  // Eligibility results that warn before use (D-183). Never blocks.
+  function cioEligibilityCaution(pol) {
+    if (!pol.lastEligibility) return 'Eligibility not checked';
+    var r = pol.lastEligibility.result;
+    return (r === 'Inactive' || r === 'Maybe Eligible' || r === 'Not Found') ? r : null;
+  }
+  // How a policy is named in the pickers and the policy list: payer, plan
+  // name (C-04's plan.plan_name) and member ID, so two plans from the same
+  // payer can be told apart. A policy with no plan name omits it.
+  function cioPolicyLabel(pol) {
+    return [pol.payer, pol.planName, pol.memberId].filter(Boolean).join(' · ');
+  }
+  function cioEligibilityLabel(pol) {
+    return pol.lastEligibility ? pol.lastEligibility.result : 'Eligibility not checked';
+  }
 
-  // Yesterday as YYYY-MM-DD — the honest "as of" stamp for a nightly batch
-  // feed (it ran overnight, so its snapshot predates today).
-  function apptDataviewAsOf() {
-    var d = new Date();
-    d.setDate(d.getDate() - 1);
-    function pad(n) { return (n < 10 ? '0' : '') + n; }
+  function addDaysIso(iso, n) {
+    var parts = String(iso).split('-');
+    var d = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+    d.setDate(d.getDate() + n);
+    function pad(x) { return (x < 10 ? '0' : '') + x; }
     return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
   }
 
-  // The live-only row: a same-day walk-in booked AFTER the overnight dataview
-  // ran, so only the live athena call knows about it. Rebuilt per refresh so
-  // its date is always "today".
+  // What athena holds for a fresh patient. Rebuilt per call (dates are
+  // relative to today); callers deep-copy before mutating.
+  function appointmentsSeed() {
+    var today = rtvToday();
+    return [
+      {
+        id: 'APT-58800', encounterId: null, date: addDaysIso(today, -420), time: '8:45 AM',
+        type: 'Office Visit', provider: 'Dr. Rachel Nguyen, MD', department: 'Internal Medicine',
+        location: 'Austin Central Clinic — Suite 210', status: 'Completed',
+        primary: APPT_BCBS, secondary: APPT_AETNA,
+      },
+      {
+        id: 'APT-62910', encounterId: null, date: '2025-12-10', time: '2:15 PM',
+        type: 'Follow Up', provider: 'Dr. Marcus Bell, MD', department: 'Endocrinology',
+        location: 'Austin Central Clinic — Suite 340', status: 'Completed',
+        primary: APPT_HUMANA, secondary: null,
+      },
+      {
+        id: 'APT-71022', encounterId: null, date: '2026-03-01', time: '9:00 AM',
+        type: 'Office Visit', provider: 'Dr. Rachel Nguyen, MD', department: 'Internal Medicine',
+        location: 'Austin Central Clinic — Suite 210', status: 'Completed',
+        primary: APPT_BCBS, secondary: APPT_AETNA,
+        // M7 7d (C-08, D-227): linked to open claim 900010, which is outside
+        // the 6-month default window, so it shows the combined message.
+        claimIds: ['900010'],
+      },
+      {
+        id: 'APT-77450', encounterId: null, date: '2026-04-17', time: '3:30 PM',
+        type: 'Telehealth Follow Up', provider: 'Dr. Marcus Bell, MD', department: 'Endocrinology',
+        location: 'Telehealth', status: 'Cancelled',
+        primary: APPT_BCBS, secondary: APPT_AETNA,
+      },
+      {
+        // The CURRENT encounter's appointment — matched to the launch encounter
+        // by encounterId (E-558843), which drives the card's "Current" highlight.
+        id: 'APT-88843', encounterId: 'E-558843', date: '2026-06-03', time: '10:30 AM',
+        type: 'Office Visit', provider: 'Dr. Rachel Nguyen, MD', department: 'Internal Medicine',
+        location: 'Austin Central Clinic — Suite 210', status: 'Checked In',
+        primary: APPT_BCBS, secondary: APPT_AETNA,
+      },
+      {
+        id: 'APT-90177', encounterId: null, date: '2026-09-02', time: '11:00 AM',
+        type: 'Office Visit', provider: 'Dr. Rachel Nguyen, MD', department: 'Internal Medicine',
+        location: 'Austin Central Clinic — Suite 210', status: 'Scheduled',
+        primary: APPT_BCBS, secondary: APPT_AETNA,
+      },
+      {
+        id: 'APT-94120', encounterId: null, date: addDaysIso(today, 14), time: '9:30 AM',
+        type: 'Office Visit', provider: 'Dr. Rachel Nguyen, MD', department: 'Internal Medicine',
+        location: 'Austin Central Clinic — Suite 210', status: 'Scheduled',
+        primary: APPT_BCBS, secondary: APPT_AETNA,
+      },
+      {
+        id: 'APT-95233', encounterId: null, date: addDaysIso(today, 45), time: '1:00 PM',
+        type: 'Follow Up', provider: 'Dr. Marcus Bell, MD', department: 'Endocrinology',
+        location: 'Austin Central Clinic — Suite 340', status: 'Scheduled',
+        primary: APPT_BCBS, secondary: APPT_AETNA,
+      },
+      {
+        // No secondary on this appointment.
+        id: 'APT-96410', encounterId: null, date: addDaysIso(today, 120), time: '8:00 AM',
+        type: 'Annual Wellness Visit', provider: 'Dr. Rachel Nguyen, MD', department: 'Internal Medicine',
+        location: 'Austin Central Clinic — Suite 210', status: 'Scheduled',
+        primary: APPT_BCBS, secondary: null,
+      },
+      {
+        // C-08: this appointment's insurance couldn't be read — it shows
+        // "Unavailable" and can't be chosen for Change insurance order.
+        id: 'APT-97002', encounterId: null, date: addDaysIso(today, 200), time: '7:30 AM',
+        type: 'Lab Visit', provider: 'Dr. Marcus Bell, MD', department: 'Endocrinology',
+        location: 'Austin Central Clinic — Suite 340', status: 'Scheduled',
+        primary: null, secondary: null, insuranceUnavailable: true,
+      },
+      {
+        // M7 7d (C-08 "Linked claim IDs", D-227): a recent visit linked to
+        // open claim 900001 and closed claim 900008 (inside the 6-month
+        // claims window, D-170).
+        id: 'APT-61770', encounterId: null, date: addDaysIso(today, -20), time: '9:15 AM',
+        type: 'Office Visit', provider: 'Dr. Marcus Bell, MD', department: 'Endocrinology',
+        location: 'Austin Central Clinic — Suite 340', status: 'Completed',
+        primary: APPT_BCBS, secondary: APPT_AETNA,
+        claimIds: ['900001', '900008'],
+      },
+    ].concat(insDemoAppointmentRows(today));
+  }
+  // ?ins= demo rows for the post-success offer (D-212, D-217): an upcoming
+  // appointment that still bills the old (reversed) order (post-mismatch), or
+  // a PAST one that does (post-past-only, never offered).
+  function insDemoAppointmentRows(today) {
+    var mode = insDemoMode();
+    if (mode === 'post-mismatch') {
+      return [{
+        id: 'APT-94630', encounterId: null, date: addDaysIso(today, 35), time: '10:15 AM',
+        type: 'Follow Up', provider: 'Dr. Marcus Bell, MD', department: 'Endocrinology',
+        location: 'Austin Central Clinic — Suite 340', status: 'Scheduled',
+        primary: APPT_AETNA, secondary: APPT_BCBS,
+      }];
+    }
+    if (mode === 'post-past-only') {
+      return [{
+        id: 'APT-61580', encounterId: null, date: addDaysIso(today, -20), time: '10:15 AM',
+        type: 'Follow Up', provider: 'Dr. Marcus Bell, MD', department: 'Endocrinology',
+        location: 'Austin Central Clinic — Suite 340', status: 'Completed',
+        primary: APPT_AETNA, secondary: APPT_BCBS,
+      }];
+    }
+    return [];
+  }
+
+  // The walk-in booked in athena after the launch read (see the block above).
   function apptLiveWalkIn() {
     return {
       id: 'APT-93110', encounterId: null, date: rtvToday(), time: '1:45 PM',
       type: 'Walk-In Visit', provider: 'Dr. Marcus Bell, MD', department: 'Internal Medicine',
-      location: 'Austin Central Clinic \u2014 Suite 210', status: 'Scheduled',
+      location: 'Austin Central Clinic — Suite 210', status: 'Scheduled',
       primary: APPT_BCBS, secondary: APPT_AETNA,
     };
   }
 
-  // In production this is the live GET /patients/{patientid}/appointments; the
-  // seeded list above is the nightly batch DATAVIEW feed. Idempotent: the live
-  // set is always re-derived from the frozen seed + the live-only rows, so
-  // refreshing again yields the same set (no duplicates, no drift).
-  // Step 25D: applied insurance updates are CARRIED THROUGH the re-derivation —
-  // refresh must not silently revert them. Honest framing: in production the
-  // per-appointment PUTs landed in athena, so a live re-fetch would return the
-  // UPDATED insurance anyway; reverting here would be the dishonest behavior.
+  function cloneJson(v) { return JSON.parse(JSON.stringify(v)); }
+
+  // ---- the simulated athena side ----
+  var ATHENA_APPT_STORE = {};
+  function athenaApptStore(pid) {
+    var key = pid == null ? '_demo' : String(pid);
+    if (!ATHENA_APPT_STORE[key]) {
+      var rows = appointmentsSeed();
+      if (cioDemoMode() === 'no-appointments') {
+        // Nothing that isn't cancelled inside the window.
+        rows = rows.filter(function (a) { return a.status === 'Cancelled' || a.id === 'APT-58800'; });
+      }
+      ATHENA_APPT_STORE[key] = { rows: rows, walkInBooked: false };
+    }
+    return ATHENA_APPT_STORE[key];
+  }
+  function currentApptPid() {
+    return currentAthenaContext ? currentAthenaContext.patientId : (lastNonNullAthenaContext ? lastNonNullAthenaContext.patientId : null);
+  }
+
+  // One live list read (C-08). Returns { rows, complete }. With
+  // ?cio=list-incomplete one department's page "fails": the rows that did load
+  // come back, marked incomplete — never shown as complete (DS-13).
+  function athenaReadAppointmentList(pid) {
+    var store = athenaApptStore(pid);
+    var rows = cloneJson(store.rows);
+    if (cioDemoMode() === 'list-incomplete') {
+      return { rows: rows.filter(function (a) { return a.department !== 'Endocrinology'; }), complete: false };
+    }
+    return { rows: rows, complete: true };
+  }
+
+  // The panel's working copy + its read metadata.
+  var APPOINTMENTS = appointmentsSeed();
+  var apptListFetchedAt = new Date();
+  var apptListComplete = true;
+  // Set when a re-read after a change fails (C-09): the list says so.
+  var apptListLoadFailed = false;
+  // Kept for the existing callers/harnesses: true once "Refresh from athena"
+  // has re-read the list for THIS patient; reset on a patient switch.
+  var appointmentsRefreshedFromAthena = false;
+
+  function setAppointmentsFromRead(read) {
+    APPOINTMENTS = read.rows;
+    apptListComplete = read.complete;
+    apptListLoadFailed = false;
+    apptListFetchedAt = new Date();
+  }
+  // The launch read for a patient (and the read on a patient switch).
+  function readAppointmentsForPatient(pid) {
+    setAppointmentsFromRead(athenaReadAppointmentList(pid));
+    appointmentsRefreshedFromAthena = false;
+  }
+  // "Refresh from athena" — a forced live read (DS-15). The walk-in was booked
+  // in athena since the launch read, so it appears now.
   function applyLiveAppointments() {
-    var applied = {};
-    APPOINTMENTS.forEach(function (a) {
-      if (a.insuranceUpdatedDate) {
-        applied[a.id] = { primary: a.primary, secondary: a.secondary, insuranceUpdatedDate: a.insuranceUpdatedDate };
-      }
-    });
-    APPOINTMENTS = appointmentsFromSeed().concat([apptLiveWalkIn()]);
-    APPOINTMENTS.forEach(function (a) {
-      var u = applied[a.id];
-      if (u) {
-        a.primary = u.primary;
-        a.secondary = u.secondary;
-        a.insuranceUpdatedDate = u.insuranceUpdatedDate;
-      }
-    });
+    var pid = currentApptPid();
+    var store = athenaApptStore(pid);
+    if (!store.walkInBooked && cioDemoMode() !== 'no-appointments') {
+      store.rows.push(apptLiveWalkIn());
+      store.walkInBooked = true;
+    }
+    setAppointmentsFromRead(athenaReadAppointmentList(pid));
     appointmentsRefreshedFromAthena = true;
   }
 
   // ---------------------------------------------------------------------------
-  // Step 25D: the session's insurance changes — the gate + "what will be
-  // applied" source. There are changes to apply when discovery found coverage
-  // this session OR eligibility verified it (the 25A OR-recommendation,
-  // adopted): both mean the session now holds insurance that the appointments'
-  // on-file copies may predate. Returns null when neither has happened (gate
-  // disabled). The payload is the patient's insurance AS IT NOW STANDS
-  // (payer + member id — the fields appointment insurance carries) plus the
-  // data-driven change-source label.
+  // Which appointments Change insurance order lists and which can be chosen.
+  // D-36 supersedes the old Scheduled-only rule: scheduled, checked in and
+  // completed can all be chosen; cancelled ones are never listed. An
+  // appointment whose insurance can't be read is listed but can't be chosen
+  // (C-08). The window is 12 months back to 12 ahead (D-178).
   // ---------------------------------------------------------------------------
-  function sessionInsuranceCurrent() {
-    if (!currentPatient) return null;
-    if (!insuranceDiscovered && !insuranceAccumsVerified) return null;
-    var ins = currentPatient.insurance || {};
-    // 29D (fallback honesty): never fabricate a verification date. The label
-    // says "Eligibility verified", so if the accumulator stamp is somehow null
-    // (defensive-only today — insuranceAccumsVerified and insuranceVerifiedDate
-    // are set together in runEligibilityCheck), fall back to the eligibility
-    // CHECK's real stamp; if both are empty, omit the date clause entirely.
-    // The old code minted TODAY here, presenting a run that never happened.
-    var verifiedStamp = insuranceVerifiedDate || checkStamp('eligibility');
-    var source = insuranceDiscovered
-      ? 'Coverage discovered this session'
-      : (verifiedStamp ? 'Eligibility verified ' + verifiedStamp : 'Eligibility verified');
-    return {
-      primary: ins.primary ? { payer: ins.primary.payer, memberId: ins.primary.memberId } : null,
-      secondary: ins.secondary ? { payer: ins.secondary.payer, memberId: ins.secondary.memberId } : null,
-      source: source,
-    };
+  var CIO_WINDOW_MONTHS = 12;
+  function cioWindow() {
+    var today = rtvToday();
+    var parts = today.split('-');
+    function shift(months) {
+      var d = new Date(Number(parts[0]), Number(parts[1]) - 1 + months, Number(parts[2]));
+      function pad(x) { return (x < 10 ? '0' : '') + x; }
+      return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+    }
+    return { start: shift(-CIO_WINDOW_MONTHS), end: shift(CIO_WINDOW_MONTHS) };
+  }
+  function cioListedAppointments(rows) {
+    var w = cioWindow();
+    return (rows || APPOINTMENTS).filter(function (a) {
+      return a.status !== 'Cancelled' && a.date >= w.start && a.date <= w.end;
+    });
+  }
+  function appointmentChoosability(a) {
+    if (a.status === 'Cancelled') return { choosable: false, reason: 'Cancelled' };
+    if (a.insuranceUnavailable) return { choosable: false, reason: 'Insurance unavailable — can’t be chosen' };
+    return { choosable: true, reason: null };
   }
 
-  // Mock business rule (PENDING Craig's athena testing — may flip; one-line
-  // change here if athena allows post-check-in updates): appointment insurance
-  // canNOT be updated once checked in. Scheduled = updatable; Checked In /
-  // Completed = not updatable; Cancelled = not applicable.
-  function appointmentInsuranceUpdatability(a) {
-    if (a.status === 'Scheduled') return { updatable: true, reason: null };
-    if (a.status === 'Checked In') return { updatable: false, reason: 'Not updatable \u2014 checked in' };
-    if (a.status === 'Completed') return { updatable: false, reason: 'Not updatable \u2014 completed' };
-    return { updatable: false, reason: 'Not applicable \u2014 cancelled' };
+  // The order an appointment carries, as insurance IDs ("" = none). Compared
+  // to catch a change made in athena since the list was loaded (PST-20) and to
+  // skip a write when nothing would change (D-185).
+  function apptOrderKey(a) {
+    if (!a || a.insuranceUnavailable) return null;
+    return (a.primary ? a.primary.insuranceId || '' : '') + '|' + (a.secondary ? a.secondary.insuranceId || '' : '');
+  }
+  function insuranceText(cov) {
+    return cov ? cov.payer + ' · ' + cov.memberId : 'None';
   }
 
-  // The per-appointment mutation — overwrites the working-copy row's insurance
-  // with the session's current set and stamps it. In production this is where
-  // the INDIVIDUAL PUT/POST /appointments/{appointmentid}/insurances call goes
-  // (no batch endpoint exists — exactly why the modal shows sequential
-  // per-appointment results).
-  // 26D: parametrized — `values` is the insurance set to write ({ primary,
-  // secondary } of { payer, memberId }). The 25D card flow keeps passing
-  // sessionInsuranceCurrent() explicitly; the Post Data run passes ITS
-  // resolved Payer/Member ID choices. Explicit default: a value-less call
-  // falls back to the session-current set (never writes undefined).
-  function applyInsuranceUpdateToAppointment(a, values) {
-    var v = values || sessionInsuranceCurrent();
-    if (!v) return;
-    a.primary = v.primary ? { payer: v.primary.payer, memberId: v.primary.memberId } : a.primary;
-    a.secondary = v.secondary ? { payer: v.secondary.payer, memberId: v.secondary.memberId } : null;
-    a.insuranceUpdatedDate = rtvToday();
+  // The per-appointment write (C-09): re-points the appointment at the chosen
+  // policies BY ATHENA INSURANCE ID (PST-05), primary required, secondary
+  // optional (D-182). In production this is PUT /appointments/{id}/insurances
+  // (primaryinsuranceid, secondaryinsuranceid) through Orion. Here it writes
+  // the simulated athena store.
+  function athenaWriteAppointmentInsurance(pid, apptId, primaryId, secondaryId) {
+    var store = athenaApptStore(pid);
+    var pPol = cioPolicyById(primaryId);
+    var sPol = secondaryId ? cioPolicyById(secondaryId) : null;
+    store.rows.forEach(function (a) {
+      if (a.id !== apptId) return;
+      a.primary = pPol ? { insuranceId: pPol.insuranceId, payer: pPol.payer, memberId: pPol.memberId } : null;
+      a.secondary = sPol ? { insuranceId: sPol.insuranceId, payer: sPol.payer, memberId: sPol.memberId } : null;
+      a.insuranceUnavailable = false;
+      // FrontRunner's own record (C-09: "insurance last updated" comes from
+      // the run record, not from athena).
+      a.insuranceUpdatedDate = rtvToday();
+    });
   }
 
   // 26D: ONE result-state styler for every sequential-run status element —
-  // the 25D card flow's per-appointment rows AND the Post Data run's
-  // per-section + per-appointment rows (R-25 pending/success/failed tones).
-  function setRunResultState(node, kind, text) {
+  // the Post Data run's per-section + per-appointment rows (R-25
+  // pending/success/failed tones) and Change insurance order's per-appointment
+  // results, which add unchanged, skipped and waiting-for-athena.
+  // opts.chip renders the state as a platform-tone status chip (style spec
+  // 2.6) instead of coloured text: Changed = success, Unchanged = neutral,
+  // Skipped and Uncertain = warning, Not changed = danger, Waiting = info.
+  var RUN_RESULT_CHIP = {
+    pending: 'badge badge-neutral', updated: 'badge badge-green', failed: 'badge badge-red',
+    uncertain: 'badge badge-amber', unchanged: 'badge badge-neutral', skipped: 'badge badge-amber',
+    waiting: 'badge badge-blue',
+  };
+  function setRunResultState(node, kind, text, opts) {
     node.textContent = text;
+    if (opts && opts.chip) {
+      // Keep the slot's own class (e.g. appt-row-result) under the chip's.
+      var base = node.getAttribute('data-base-class');
+      if (base == null) { base = node.className || ''; node.setAttribute('data-base-class', base); }
+      node.className = (base ? base + ' ' : '') + (RUN_RESULT_CHIP[kind] || 'badge badge-neutral');
+      node.setAttribute('data-result', kind);
+      css(node, { fontStyle: kind === 'pending' ? 'italic' : 'normal' });
+      return;
+    }
     if (kind === 'pending') css(node, { color: '#d97706', fontStyle: 'italic', fontWeight: '600' });
     else if (kind === 'failed') css(node, { color: '#dc2626', fontStyle: 'normal', fontWeight: '700' });
     // 'uncertain' — the ADR-ATH-010 insurance-write outcome: a non-idempotent
     // CREATE that may or may not have landed. Amber and settled (not the
     // italic in-flight pending style): it is a FINAL state requiring human
     // reconciliation, never a retry.
-    else if (kind === 'uncertain') css(node, { color: '#d97706', fontStyle: 'normal', fontWeight: '700' });
+    else if (kind === 'uncertain' || kind === 'skipped') css(node, { color: THEME.amber, fontStyle: 'normal', fontWeight: '700' });
+    else if (kind === 'unchanged') css(node, { color: THEME.slate500, fontStyle: 'normal', fontWeight: '700' });
+    else if (kind === 'waiting') css(node, { color: THEME.navy, fontStyle: 'italic', fontWeight: '600' });
     else css(node, { color: '#16a34a', fontStyle: 'normal', fontWeight: '700' });
   }
 
   // --- 26B: the ONE shared select-phase engine -------------------------------
-  // Two surfaces render appointment selection — the 25D card flow
-  // (openApplyInsuranceModal) and the Post Data modal's restored Appointments
-  // tab. Both MUST render from this one implementation (rule + row builder);
-  // never fork a second copy. appointmentInsuranceUpdatability() above is the
-  // shared rule; these are the shared presentation pieces extracted from 25D.
+  // Every surface that lists appointments for selection renders from this one
+  // row builder — Change insurance order, the Insurance modal's demote
+  // Appointments tab, and the Post Data run view. Never fork a second copy.
+  // appointmentChoosability() above is the shared rule.
 
-  // One line summarizing a working-copy row's CURRENT insurance.
+  // One line summarizing a row's CURRENT insurance.
   function insuranceLineText(a) {
-    var s = a.primary.payer + ' \u00B7 ' + a.primary.memberId;
-    if (a.secondary) s += ' \u00B7 2nd: ' + a.secondary.payer;
-    return s;
+    if (a.insuranceUnavailable) return 'Insurance: Unavailable';
+    return 'Primary: ' + insuranceText(a.primary) + '  ·  Secondary: ' + insuranceText(a.secondary);
   }
 
-  // Date-ascending copy of the shared working copy — both surfaces list rows
-  // in the same order.
-  function sortedAppointments() {
-    return APPOINTMENTS.slice().sort(function (a, b) {
-      return a.date < b.date ? -1 : a.date > b.date ? 1 : 0;
-    });
+  // Change insurance order's order: upcoming first (soonest first), then past,
+  // newest first (C-08, D-178).
+  function sortedAppointments(rows) {
+    var today = rtvToday();
+    var list = (rows || APPOINTMENTS).slice();
+    var upcoming = list.filter(function (a) { return a.date >= today; })
+      .sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; });
+    var past = list.filter(function (a) { return a.date < today; })
+      .sort(function (a, b) { return a.date > b.date ? -1 : a.date < b.date ? 1 : 0; });
+    return upcoming.concat(past);
   }
 
-  // Builds ONE select-phase checkbox row (25D presentation, verbatim):
-  // APT id · date·time·type · status badge · current-insurance line;
-  // Scheduled rows selectable + PRE-CHECKED, Checked In / Completed / Cancelled
-  // visible but disabled with the rule's reason line. Returns the same row
-  // state shape 25D's sequential phases consume ({ appt, cb, row, insLine,
-  // result }). opts:
-  //   onChange      — checkbox change listener (updatable rows only).
-  //   markForSubmit — Post Data modal REVIEW tab only: tags the checkbox
-  //                   (.post-appointment + data-appt-id) so the 26D run
-  //                   capture (startPostRun) can collect checked ids.
+  // Builds ONE select-phase checkbox row: date · time · type, status chip,
+  // department · provider, the current primary and secondary (payer · member
+  // ID). Choosable rows are selectable; a row whose insurance is Unavailable is
+  // listed but disabled with the reason. Returns { appt, cb, row, insLine,
+  // result, detail }. opts:
+  //   onChange      — checkbox change listener (choosable rows only).
+  //   preCheck      — check choosable rows initially (the demote tab only;
+  //                   Change insurance order leaves the choice to staff).
+  //   markForSubmit — Post Data modal only: tags the checkbox
+  //                   (.post-appointment + data-appt-id) for the run capture.
   function buildAppointmentSelectRow(a, opts) {
     opts = opts || {};
-    var upd = appointmentInsuranceUpdatability(a);
+    var upd = appointmentChoosability(a);
     var row = el('label');
+    row.setAttribute('data-appt-id', a.id);
     css(row, {
       display: 'flex', alignItems: 'flex-start', gap: '10px',
       border: '1px solid ' + THEME.borderSoft, borderRadius: '8px',
-      padding: '10px 12px', background: '#fff',
-      cursor: upd.updatable ? 'pointer' : 'default',
-      opacity: upd.updatable ? '1' : '0.6',
+      padding: '10px 12px', background: '#fff', minWidth: '0',
+      cursor: upd.choosable ? 'pointer' : 'default',
     });
     var cb = el('input');
     cb.type = 'checkbox';
-    cb.checked = upd.updatable;   // updatable rows pre-checked
-    cb.disabled = !upd.updatable;
+    cb.checked = !!(opts.preCheck && upd.choosable);
+    cb.disabled = !upd.choosable;
+    cb.setAttribute('aria-label', 'Choose appointment ' + fmtRunDate(a.date) + ' ' + a.time + ' ' + a.type);
     if (opts.markForSubmit) {
       cb.className = 'post-appointment';
       cb.setAttribute('data-appt-id', a.id);
     }
-    css(cb, { marginTop: '3px', flex: '0 0 auto' });
+    css(cb, { marginTop: '3px', flex: '0 0 auto', width: '16px', height: '16px', accentColor: THEME.navy });
 
     var main = el('div');
     css(main, { display: 'flex', flexDirection: 'column', gap: '4px', flex: '1', minWidth: '0' });
     var top = el('div');
     css(top, { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' });
-    var idEl = el('span', null, a.id);
-    css(idEl, { fontFamily: THEME.mono, fontWeight: '700', fontSize: '12px', color: THEME.slate900 });
-    var when = el('span', null, fmtRunDate(a.date) + ' \u00B7 ' + a.time + ' \u00B7 ' + a.type);
-    css(when, { fontSize: '12px', color: THEME.slate900 });
+    var when = el('span', null, fmtRunDate(a.date) + ' · ' + a.time + ' · ' + a.type);
+    css(when, { fontSize: '13px', fontWeight: '600', color: THEME.slate900 });
     var badge = el('span', statusBadgeClass(a.status), a.status);
-    top.appendChild(idEl); top.appendChild(when); top.appendChild(badge);
+    top.appendChild(when); top.appendChild(badge);
     main.appendChild(top);
-    var insLine = el('div', null, insuranceLineText(a));
-    css(insLine, { fontSize: '12px', color: THEME.slate500 });
+    var where = el('div', null, a.department + ' · ' + a.provider);
+    css(where, { fontSize: '12px', color: THEME.slate500 });
+    main.appendChild(where);
+    var insLine = el('div', 'appt-ins-line', insuranceLineText(a));
+    css(insLine, { fontSize: '12px', color: a.insuranceUnavailable ? THEME.amber : THEME.slate900, overflowWrap: 'anywhere' });
     main.appendChild(insLine);
-    if (!upd.updatable) {
-      var reason = el('div', null, upd.reason);
+    if (!upd.choosable) {
+      var reason = el('div', 'appt-row-reason', upd.reason);
       css(reason, { fontSize: '12px', color: THEME.slate500, fontStyle: 'italic' });
       main.appendChild(reason);
     }
+    // Per-row result detail (reason, athena's current order) — filled by runs.
+    var detail = el('div', 'appt-row-detail');
+    css(detail, { fontSize: '12px', color: THEME.slate500, display: 'none', overflowWrap: 'anywhere' });
+    main.appendChild(detail);
 
-    // Per-row result slot — 25D's pending/result states render here (phase
-    // 2/3); the Post Data tab gains the same slot in 26D's async submit.
-    var result = el('span');
-    css(result, { flex: '0 0 auto', fontSize: '12px', alignSelf: 'center', whiteSpace: 'nowrap' });
+    // Per-row result slot — run states render here.
+    var result = el('span', 'appt-row-result');
+    css(result, { flex: '0 0 auto', fontSize: '12px', alignSelf: 'flex-start', whiteSpace: 'nowrap' });
 
     row.appendChild(cb); row.appendChild(main); row.appendChild(result);
-    if (upd.updatable && typeof opts.onChange === 'function') cb.addEventListener('change', opts.onChange);
-    return { appt: a, cb: cb, row: row, insLine: insLine, result: result };
+    if (upd.choosable && typeof opts.onChange === 'function') cb.addEventListener('change', opts.onChange);
+    return { appt: a, cb: cb, row: row, insLine: insLine, result: result, detail: detail };
   }
 
   // Freshness stamp — data-driven, shared by the card face and the status-dot
-  // tip so they can never disagree.
+  // tip so they can never disagree (DS-08: the fetched time is always shown).
+  function fmtFetchedTime(d) {
+    var h = d.getHours();
+    var m = d.getMinutes();
+    var ampm = h >= 12 ? 'PM' : 'AM';
+    h = h % 12 || 12;
+    return h + ':' + (m < 10 ? '0' : '') + m + ' ' + ampm;
+  }
   function appointmentsSourceStamp() {
-    return appointmentsRefreshedFromAthena
-      ? 'Live from NextGen \u00B7 retrieved ' + fmtRunDate(rtvToday())
-      : 'Nightly dataview \u00B7 as of ' + fmtRunDate(apptDataviewAsOf());
+    var d = apptListFetchedAt;
+    function pad(n) { return (n < 10 ? '0' : '') + n; }
+    var iso = d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+    return 'Live from NextGen · fetched ' + fmtRunDate(iso) + ' ' + fmtFetchedTime(d);
   }
 
   // Single source for the collapsed key-status (and anything else that needs
@@ -2363,17 +5369,18 @@
       else if (a.date > today && a.status === 'Scheduled' && (!nextDate || a.date < nextDate)) nextDate = a.date;
     });
     var label = total + (total === 1 ? ' appointment' : ' appointments');
-    if (todayCount) return label + ' \u00B7 ' + todayCount + ' today';
-    if (nextDate) return label + ' \u00B7 next ' + fmtRunDate(nextDate);
+    if (todayCount) return label + ' · ' + todayCount + ' today';
+    if (nextDate) return label + ' · next ' + fmtRunDate(nextDate);
     return label;
   }
 
-  // Status-dot entry — computed at wire time. Amber while on the stale-possible
-  // dataview, green once refreshed live; the tip is the freshness stamp itself.
+  // Status-dot entry — computed at wire time. Green for a complete live read;
+  // amber when the list is incomplete or the last re-read failed.
   function appointmentsDotStatus(green, amber) {
+    var ok = apptListComplete && !apptListLoadFailed;
     return {
-      color: appointmentsRefreshedFromAthena ? green : amber,
-      tip: appointmentsSourceStamp(),
+      color: ok ? green : amber,
+      tip: ok ? appointmentsSourceStamp() : 'Some appointments couldn’t be loaded — retry',
     };
   }
 
@@ -2394,8 +5401,7 @@
     css(card, { position: 'relative' });
 
     card.appendChild(el('h2', null, 'Appointments'));
-    card.appendChild(el('p', 'card-sub',
-      'Patient schedule from NextGen \u2014 nightly dataview feed with on-demand live refresh'));
+    card.appendChild(el('p', 'card-sub', 'Patient schedule, live from NextGen'));
 
     // Freshness stamp + the Refresh action.
     var srcRow = el('div');
@@ -2435,38 +5441,50 @@
     css(btnWrap, { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' });
     btnWrap.appendChild(refreshBtn);
 
-    // Step 25D: the apply-insurance launcher. Gated on the session actually
-    // holding insurance changes (discovery OR verified eligibility — the 25A
-    // OR-recommendation); otherwise honestly disabled with the reason below.
-    var sessionIns = sessionInsuranceCurrent();
-    var applyBtn = el('button');
-    applyBtn.type = 'button';
-    applyBtn.id = 'appointments-apply-insurance';
-    applyBtn.textContent = 'Apply insurance updates';
-    css(applyBtn, {
+    // CHANGE-INSURANCE-ORDER: replaces the 25D "Apply insurance updates"
+    // launcher (D-181). Unavailable — disabled, with the reason as text —
+    // without a posting role (D-118, D-120), with one insurance on file, while
+    // the list is incomplete, or with nothing to change (PM-58, C-08).
+    var cioReason = cioUnavailableReason();
+    var cioBtn = el('button');
+    cioBtn.type = 'button';
+    cioBtn.id = 'appointments-change-insurance-order';
+    cioBtn.textContent = 'Change insurance order';
+    css(cioBtn, {
       background: '#fff', color: THEME.navy, border: '1px solid ' + THEME.navy,
       borderRadius: '8px', padding: '6px 12px', fontSize: '12px', fontWeight: '600',
       cursor: 'pointer', fontFamily: 'inherit',
     });
-    if (!sessionIns) {
-      applyBtn.disabled = true;
-      css(applyBtn, { opacity: '0.5', cursor: 'default', borderColor: THEME.borderInput, color: THEME.slate500 });
+    if (cioReason) {
+      cioBtn.disabled = true;
+      cioBtn.setAttribute('aria-describedby', 'appointments-cio-reason');
+      css(cioBtn, { opacity: '0.5', cursor: 'default', borderColor: THEME.borderInput, color: THEME.slate500 });
     } else {
-      applyBtn.addEventListener('click', function () { openApplyInsuranceModal(); });
+      cioBtn.addEventListener('click', function () { openChangeInsuranceOrder(); });
     }
-    btnWrap.appendChild(applyBtn);
+    btnWrap.appendChild(cioBtn);
 
     srcRow.appendChild(stamp);
     srcRow.appendChild(btnWrap);
     card.appendChild(srcRow);
 
-    // Honest gate note — shown only while there is nothing to apply.
-    if (!sessionIns) {
-      var gateNote = el('div', null,
-        'No insurance changes this session \u2014 run discovery or verify eligibility first.');
+    if (cioReason) {
+      var gateNote = el('div', null, cioReason);
+      gateNote.id = 'appointments-cio-reason';
       css(gateNote, { marginTop: '6px', fontSize: '12px', color: THEME.slate500, fontStyle: 'italic' });
       card.appendChild(gateNote);
     }
+    // C-08 / C-09: an incomplete list, or a failed re-read after a change, is
+    // never shown as complete.
+    if (!apptListComplete || apptListLoadFailed) {
+      var partial = el('div', 'appointments-list-incomplete',
+        apptListLoadFailed ? 'Appointments couldn\u2019t be loaded \u2014 retry' : 'Some appointments couldn\u2019t be loaded \u2014 retry');
+      css(partial, { marginTop: '6px', fontSize: '12px', fontWeight: '600', color: THEME.amber });
+      card.appendChild(partial);
+    }
+    // D-53: a run that finished while another patient was open.
+    var away = cioAwayResultsBlock();
+    if (away) card.appendChild(away);
 
     // Appointment rows — 23B compact style, chronological. 25C: rows are now
     // navigable — the 24D2 claim-row affordance (button, hover border/shadow,
@@ -2540,14 +5558,13 @@
   }
 
   // Step 25C: read-only appointment detail modal — shared 600px shell (see
-  // openClaimDetailModal). Simulates the LIVE per-selection round trip (R-5:
-  // the LIST may come from the stale nightly dataview, but a selected
-  // appointment's detail is fetched live): the modal opens IMMEDIATELY with a
-  // compact "Retrieving…" state, then renders the detail after a short beat.
-  // Strict Step-16 scoping: if the athena context switches patients mid-fetch,
-  // the modal closes without rendering (never show one patient's appointment
-  // under another patient's session). No mutations — 25D adds the
-  // apply-insurance action.
+  // openClaimDetailModal). Simulates a per-selection round trip: the modal
+  // opens IMMEDIATELY with a compact "Retrieving…" state, then renders the
+  // detail after a short beat. NOTE (reported 2026-11-14, not changed here):
+  // C-08 / D-180 say the detail shows the list row with no separate athena
+  // read; this simulated fetch predates that. Strict Step-16 scoping: if the
+  // athena context switches patients mid-fetch, the modal closes without
+  // rendering. No mutations.
   function openAppointmentDetailModal(appt) {
     if (!currentPatient) return;
     var p = currentPatient;
@@ -2555,6 +5572,8 @@
     // 25D hardening: the simulated-fetch timer is tracked so closeModal can
     // clear it if the modal is dismissed during the loading phase.
     var pendingFetchTimer = null;
+    // M7 7d: the Claims row's subscription to the claims read.
+    var removeClaimsListener = null;
 
     var overlay = el('div');
     css(overlay, {
@@ -2567,7 +5586,7 @@
     dialog.setAttribute('aria-modal', 'true');
     dialog.setAttribute('aria-label', 'Appointment ' + appt.id);
     css(dialog, {
-      background: '#ffffff', borderRadius: '12px', width: '100%', maxWidth: '600px',
+      background: '#ffffff', borderRadius: '12px', width: '100%', maxWidth: 'min(760px, 100%)',
       maxHeight: '90vh', display: 'flex', flexDirection: 'column',
       boxShadow: '0 20px 45px rgba(0,0,0,0.28)', color: THEME.slate900, fontFamily: 'inherit',
     });
@@ -2577,6 +5596,7 @@
       // 25D hardening: dismissing during the loading phase cancels the
       // simulated fetch — no render fires against a detached body.
       if (pendingFetchTimer) { clearTimeout(pendingFetchTimer); pendingFetchTimer = null; }
+      if (removeClaimsListener) { removeClaimsListener(); removeClaimsListener = null; }
       document.removeEventListener('keydown', onKey);
       if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
       if (prevFocus && typeof prevFocus.focus === 'function') prevFocus.focus();
@@ -2658,6 +5678,27 @@
       kvText('Location', appt.location);
       // Only the launch encounter's appointment carries an encounter link.
       if (appt.encounterId) kvText('Encounter', appt.encounterId);
+      // M7 7d (PM-77, D-227): every claim athena links to this appointment
+      // (C-08 "Linked claim IDs"), each opening the claim detail or the
+      // closed-or-unavailable message. The row follows the claims read in
+      // its own cell; a failed read shows the error + Retry here only.
+      var claimIds = appt.claimIds || [];
+      var cl = el('div', null, 'Claims');
+      css(cl, { color: THEME.slate500, fontWeight: '600', fontSize: '12px' });
+      var claimsCell = el('div');
+      claimsCell.setAttribute('data-appt-claims', appt.id);
+      css(claimsCell, { color: THEME.slate900, minWidth: '0' });
+      kv.appendChild(cl); kv.appendChild(claimsCell);
+      var paintClaims = function () { renderAppointmentClaimsCell(claimsCell, claimIds); };
+      paintClaims();
+      if (claimIds.length) {
+        claimsListeners.push(paintClaims);
+        removeClaimsListener = function () {
+          var i = claimsListeners.indexOf(paintClaims);
+          if (i !== -1) claimsListeners.splice(i, 1);
+        };
+        claimsEnsureRead('open'); // reuses a successful read under 5 minutes (D-174)
+      }
       body.appendChild(kv);
 
       // --- 3. Insurance on file for this appointment ---
@@ -2685,8 +5726,17 @@
         box.appendChild(tag); box.appendChild(payer); box.appendChild(member);
         return box;
       }
-      insList.appendChild(insRow('Primary', appt.primary));
-      if (appt.secondary) {
+      if (appt.insuranceUnavailable || !appt.primary) {
+        // C-08: this appointment's insurance couldn't be read.
+        var unavail = el('div', null, 'Insurance: Unavailable');
+        css(unavail, { fontSize: '13px', fontWeight: '600', color: THEME.amber });
+        insList.appendChild(unavail);
+      } else {
+        insList.appendChild(insRow('Primary', appt.primary));
+      }
+      if (appt.insuranceUnavailable) {
+        // nothing more to show
+      } else if (appt.secondary) {
         insList.appendChild(insRow('Secondary', appt.secondary));
       } else {
         var noSec = el('div', null, 'No secondary coverage on file for this appointment.');
@@ -2694,19 +5744,13 @@
         insList.appendChild(noSec);
       }
       insWrap.appendChild(insList);
-      // Step 25D: when THIS appointment's insurance was updated this session,
-      // show the honest updated-stamp (set by applyInsuranceUpdateToAppointment).
+      // FrontRunner's own record of the last change it made here (C-09: the
+      // app's "insurance last updated" comes from that record, not athena).
       if (appt.insuranceUpdatedDate) {
         var updStamp = el('div', null, 'Insurance updated ' + fmtRunDate(appt.insuranceUpdatedDate));
         css(updStamp, { marginTop: '8px', fontSize: '12px', fontWeight: '600', color: '#16a34a' });
         insWrap.appendChild(updStamp);
       }
-      // 25D re-point (was a "next step" placeholder): the action now exists on
-      // the Appointments card.
-      var insNote = el('div', null,
-        'Session insurance changes can be applied from the Appointments card (\u201CApply insurance updates\u201D).');
-      css(insNote, { marginTop: appt.insuranceUpdatedDate ? '4px' : '8px', fontSize: '12px', color: THEME.slate500, fontStyle: 'italic' });
-      insWrap.appendChild(insNote);
       body.appendChild(insWrap);
 
       // --- 4. The modal's OWN freshness line — the detail was fetched live ---
@@ -2715,10 +5759,8 @@
       body.appendChild(fresh);
     }
 
-    // Production: this is where the live GET /appointments/{appointmentid}
-    // call goes — the detail is fetched per selection even though the list may
-    // come from the nightly dataview. Simulated here as a short round trip
-    // against the working-copy row (established async pattern).
+    // Simulated as a short round trip against the working-copy row
+    // (established async pattern). See the C-08 note above the function.
     // 25D hardening: the pending timer is cleared on early close (Esc/overlay/
     // Cancel during the loading phase) so no detached-node render fires.
     var runPatientId = currentAthenaContext && currentAthenaContext.patientId;
@@ -2755,316 +5797,874 @@
   }
 
   // ===========================================================================
-  // Step 25D: Apply insurance updates — Post-Data-style multi-select modal,
-  // three phases (RTV-modal precedent extended with the NEW sequential
-  // per-appointment mechanic):
-  //   1. Select  — "what will be applied" summary + checkbox rows for ALL
-  //      working-copy appointments (updatable pre-checked; not-updatable rows
-  //      SHOWN disabled with the reason — showing beats hiding, the user
-  //      learns WHY; deliberately differs from the old Post-Data tab's hiding).
-  //   2. Apply   — selected rows process ONE AT A TIME (pending → result,
-  //      ~600ms apart). Production reality drives this UI: the real call is an
-  //      INDIVIDUAL PUT/POST /appointments/{appointmentid}/insurances per id —
-  //      there is NO batch endpoint — so per-appointment sequential results
-  //      are the honest rendering. Footer disabled during the run (no
-  //      mid-sequence cancel complexity). runPatientId bail-out stops the
-  //      sequence immediately on a mid-run patient switch (already-applied
-  //      rows stay applied; the switch re-seed wipes them anyway).
-  //   3. Summary — settled "N updated · N failed" line + rows in final states;
-  //      footer becomes Done. Close re-renders the card so updated insurance
-  //      is visible everywhere (card/detail/Post Data — one working copy).
-  // Deterministic mock: no random failures, but 'failed' is a real code path
-  // (R-25 pending/success/failed vocabulary), not a redesign.
+  // CHANGE INSURANCE ORDER (2026-11-14) — PM-58 (3g-a), PM-72 (3g-b); C-08,
+  // C-09; D-36, D-53, D-118, D-120, D-177 to D-187. Replaces the 25D "Apply
+  // insurance updates" modal (D-181: applying insurance to appointments is done
+  // only by re-pointing them here) and is the "new step designed against" the
+  // mechanism that STEP 31's note promised: re-pointing each appointment with
+  // PUT /appointments/{id}/insurances (D-36, PST-18). Mock data only.
+  //   Step 1  choose appointments (live read, D-177; 5 s / 20 s, D-179)
+  //   Step 2  set ONE new order: Primary + Secondary (or None, D-182);
+  //           eligibility caution + "Use anyway" (D-183)
+  //   Step 3  confirm: current → new per appointment; nothing written before
+  //           Confirm; Cancel goes back and changes nothing (D-187)
+  //   Step 4  run: pre-write re-read (PST-20); one appointment at a time, each
+  //           on its own (D-186); no change, no write (D-185); waiting for
+  //           athena (usage limit); 20 s → uncertain, settled by the post-run
+  //           re-read and never resent (D-184).
+  // The run belongs to FrontRunner, not to the modal: a patient switch closes
+  // the modal, the run finishes, and its outcome shows the next time that
+  // patient is opened (D-53). One run per patient at a time (D-186).
   // ===========================================================================
-  function openApplyInsuranceModal() {
-    var current = sessionInsuranceCurrent();
-    if (!currentPatient || !current) return;
+
+  // DEMO-ONLY trigger: ?cio=<mode> on the launch URL forces one Change
+  // insurance order state (same pattern as ?mrf=). Unknown values are ignored;
+  // no switch = the happy path.
+  var CIO_DEMO_MODES = [
+    'slow', 'list-incomplete', 'one-insurance', 'no-appointments', 'no-permission',
+    'check-fails', 'check-incomplete', 'athena-changed', 'policy-inactive',
+    'insurance-unavailable', 'reject-one', 'usage-limit', 'uncertain-new',
+    'uncertain-old', 'uncertain-different', 'uncertain-reread-fails', 'in-progress',
+  ];
+  function cioDemoMode() {
+    try {
+      var m = new URLSearchParams(window.location.search).get('cio');
+      return CIO_DEMO_MODES.indexOf(m) !== -1 ? m : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // Timings. The 5 s "still loading" and the 20 s cutoff are D-179's; in
+  // production the 20 s is one setting Dev can change without a release.
+  var CIO_TIMING = {
+    readMs: 600, stillLoadingMs: 5000, cutoffMs: 20000,
+    checkMs: 700, writeMs: 700, usageWaitMs: 2500, rereadMs: 700,
+  };
+
+  // The acting user's roles (mock). Changing insurance order needs one of
+  // these (D-118, D-120); without one the control is unavailable.
+  var CIO_POST_ROLES = ['Real-Time Demographics', 'Real-Time Eligibility', 'Real-Time Insurance Discovery'];
+  function cioUserRoles() {
+    return cioDemoMode() === 'no-permission' ? ['Patient Viewer'] : ['Real-Time Eligibility'];
+  }
+  function cioUserHasPostRole() {
+    return cioUserRoles().some(function (r) { return CIO_POST_ROLES.indexOf(r) !== -1; });
+  }
+
+  // Why Change insurance order is unavailable right now, or null. Shared by
+  // both entry points (the Appointments card and the Insurance modal).
+  function cioUnavailableReason() {
+    if (!cioUserHasPostRole()) {
+      return 'Needs the Real-Time Demographics, Real-Time Eligibility or Real-Time Insurance Discovery role';
+    }
+    // D-229 (2026-11-14): one active policy is enough. Staff can still point
+    // appointments at it as primary with no secondary (a primary-only
+    // re-point); only no active policy at all leaves nothing to change.
+    if (cioActivePolicies().length < 1) return 'No insurance on file — nothing to change';
+    if (!apptListComplete || apptListLoadFailed) return 'Some appointments couldn’t be loaded — retry';
+    if (!cioListedAppointments().length) return 'No appointments to change';
+    return null;
+  }
+
+  // ---- the run engine (module-level; outlives the modal) ----
+  var CIO_RUNS_IN_PROGRESS = {};   // athena patient id -> true
+  var CIO_LAST_RUN = {};           // athena patient id -> { rows, finishedAt, seen }
+  var CIO_AUDIT = [];              // every write, failed and uncertain ones too (D-186)
+
+  function cioOrderText(primary, secondary) {
+    return 'Primary: ' + insuranceText(primary) + '  ·  Secondary: ' + insuranceText(secondary);
+  }
+  function cioPolicyPtr(id) {
+    var pol = id ? cioPolicyById(id) : null;
+    return pol ? { insuranceId: pol.insuranceId, payer: pol.payer, memberId: pol.memberId } : null;
+  }
+
+  // Runs one Change insurance order for patient `pid`.
+  //   items: [{ appt (as staff saw it), expectedKey }]
+  //   order: { primaryId, secondaryId|null }
+  //   listener(evt) — optional UI hook, detached on modal close; the run never
+  //   depends on it. Events: { type: 'checking'|'blocked'|'row'|'settling'|'done', … }
+  function cioStartRun(pid, items, order, listener, attempt) {
+    var key = String(pid);
+    var mode = cioDemoMode();
+    var ctl = { listener: listener || null };
+    function emit(evt) { if (ctl.listener) { try { ctl.listener(evt); } catch (e) { /* UI gone */ } } }
+    CIO_RUNS_IN_PROGRESS[key] = true;
+    var results = items.map(function (it) {
+      return { apptId: it.appt.id, appt: it.appt, expectedKey: it.expectedKey, state: 'queued', text: '', detail: '' };
+    });
+    var newKey = order.primaryId + '|' + (order.secondaryId || '');
+    var usageLimitUsed = false;
+    var writesSent = 0;
+    function finishBlocked(kind) {
+      delete CIO_RUNS_IN_PROGRESS[key];
+      emit({ type: 'blocked', kind: kind });
+    }
+    function setRow(r, state, text, detail) {
+      r.state = state; r.text = text; r.detail = detail || '';
+      emit({ type: 'row', row: r });
+    }
+    function audit(r, outcome) {
+      CIO_AUDIT.push({
+        at: new Date().toISOString(), user: 'acting FrontRunner user (mock)', patient: key,
+        appointmentId: r.apptId, oldOrder: r.expectedKey, newOrder: newKey, outcome: outcome,
+      });
+    }
+
+    emit({ type: 'checking' });
+    // Pre-write check: ONE live list re-read (C-08 rules out a separate
+    // insurance read per appointment). A failed or incomplete check writes
+    // nothing at all.
+    setTimeout(function () {
+      if ((mode === 'check-fails' || mode === 'check-incomplete') && !attempt) {
+        finishBlocked(mode === 'check-fails' ? 'check-failed' : 'check-incomplete');
+        return;
+      }
+      var check = athenaReadAppointmentList(pid);
+      if (!check.complete) { finishBlocked('check-incomplete'); return; }
+      var live = {};
+      check.rows.forEach(function (a) { live[a.id] = a; });
+      // Demo distortions of athena's state at the check.
+      if (mode === 'athena-changed' && results[0]) {
+        // Someone changed this appointment in athenaOne after it was loaded.
+        var changedId = results[0].apptId;
+        athenaApptStore(pid).rows.forEach(function (a) {
+          if (a.id === changedId) { a.primary = cioPolicyPtr('INS-5003'); a.secondary = null; }
+        });
+        live[changedId] = cloneJson(athenaApptStore(pid).rows.filter(function (a) { return a.id === changedId; })[0]);
+      }
+      if (mode === 'insurance-unavailable' && results[0]) {
+        live[results[0].apptId] = Object.assign({}, live[results[0].apptId], { insuranceUnavailable: true });
+      }
+      var activeIds = cioActivePolicies().map(function (pol) { return pol.insuranceId; });
+
+      var idx = 0;
+      function next() {
+        if (idx >= results.length) { settle(); return; }
+        var r = results[idx];
+        idx += 1;
+        var cur = live[r.apptId];
+        if (!cur || cur.insuranceUnavailable) {
+          setRow(r, 'skipped', 'Skipped', 'Couldn’t check this appointment — not changed');
+          next(); return;
+        }
+        if (apptOrderKey(cur) !== r.expectedKey) {
+          // Never overwrite athena's change (PST-20, D-186).
+          setRow(r, 'skipped', 'Skipped', 'Changed in NextGen since you loaded it — review. NextGen now has ' +
+            cioOrderText(cur.primary, cur.secondary));
+          next(); return;
+        }
+        var policyOk = activeIds.indexOf(order.primaryId) !== -1 &&
+          (!order.secondaryId || activeIds.indexOf(order.secondaryId) !== -1);
+        if (mode === 'policy-inactive' && idx === results.length) policyOk = false;
+        if (!policyOk) {
+          setRow(r, 'skipped', 'Skipped', 'This policy can’t be used');
+          next(); return;
+        }
+        if (apptOrderKey(cur) === newKey) {
+          // No change, no write (D-185).
+          setRow(r, 'unchanged', 'Unchanged', 'Already in that order — nothing sent');
+          next(); return;
+        }
+        writeOne(r);
+      }
+      function writeOne(r) {
+        writesSent += 1;
+        // athena's usage limit BEFORE this write is sent: it waits, then goes
+        // ahead — it was never sent, so sending it is safe.
+        if (mode === 'usage-limit' && !usageLimitUsed && writesSent === 2) {
+          usageLimitUsed = true;
+          setRow(r, 'waiting', 'Waiting for NextGen — retrying');
+          setTimeout(function () { send(r); }, CIO_TIMING.usageWaitMs);
+          return;
+        }
+        send(r);
+      }
+      function send(r) {
+        setRow(r, 'pending', 'Changing…');
+        var isFirstWrite = !r._sentBefore && writesSent === 1;
+        r._sentBefore = true;
+        if (/^uncertain-/.test(mode) && isFirstWrite) {
+          // The response never arrives. What athena actually did is decided
+          // here and only learned from the post-run re-read.
+          if (mode === 'uncertain-new' || mode === 'uncertain-reread-fails') {
+            athenaWriteAppointmentInsurance(pid, r.apptId, order.primaryId, order.secondaryId);
+          } else if (mode === 'uncertain-different') {
+            athenaApptStore(pid).rows.forEach(function (a) {
+              if (a.id === r.apptId) { a.primary = cioPolicyPtr('INS-5003'); a.secondary = cioPolicyPtr('INS-5001'); }
+            });
+          }
+          setTimeout(function () {
+            // 20 s with no response: uncertain, never resent (D-179, D-184).
+            audit(r, 'uncertain');
+            setRow(r, 'uncertain', 'Uncertain', 'No response from NextGen after 20 seconds — checking after the run');
+            next();
+          }, CIO_TIMING.cutoffMs);
+          return;
+        }
+        setTimeout(function () {
+          if (mode === 'reject-one' && writesSent === 2 && !r._rejected) {
+            r._rejected = true;
+            audit(r, 'failed');
+            setRow(r, 'failed', 'Not changed', 'NextGen: The appointment type doesn’t allow insurance changes.');
+            next(); return;
+          }
+          athenaWriteAppointmentInsurance(pid, r.apptId, order.primaryId, order.secondaryId);
+          audit(r, 'changed');
+          r.now = { primary: cioPolicyPtr(order.primaryId), secondary: cioPolicyPtr(order.secondaryId) };
+          setRow(r, 'updated', 'Changed');
+          next();
+        }, CIO_TIMING.writeMs);
+      }
+
+      // After the run: one re-read so the panel shows athena's state, and the
+      // settling of every uncertain row (D-184).
+      function settle() {
+        emit({ type: 'settling' });
+        setTimeout(function () {
+          var rereadFailed = mode === 'uncertain-reread-fails';
+          var after = rereadFailed ? null : athenaReadAppointmentList(pid);
+          var byId = {};
+          if (after) after.rows.forEach(function (a) { byId[a.id] = a; });
+          // C-09: each row's new primary and secondary as athena holds them
+          // after the run, from the re-read.
+          results.forEach(function (r) { if (byId[r.apptId]) r.now = cloneJson(byId[r.apptId]); });
+          results.forEach(function (r) {
+            if (r.state !== 'uncertain') return;
+            var now = byId[r.apptId];
+            if (!now) {
+              setRow(r, 'uncertain', 'Uncertain', 'Uncertain — check before changing again');
+            } else if (apptOrderKey(now) === newKey) {
+              setRow(r, 'updated', 'Changed');
+            } else if (apptOrderKey(now) === r.expectedKey) {
+              setRow(r, 'failed', 'Not changed', 'Not changed — try again');
+            } else {
+              setRow(r, 'skipped', 'Skipped', 'Changed in NextGen since you loaded it — review. NextGen now has ' +
+                cioOrderText(now.primary, now.secondary));
+            }
+          });
+          delete CIO_RUNS_IN_PROGRESS[key];
+          var onScreen = String(currentApptPid()) === key;
+          if (onScreen) {
+            if (after) setAppointmentsFromRead(after);
+            else apptListLoadFailed = true;   // C-09: results still show; the list says it couldn't load
+          }
+          CIO_LAST_RUN[key] = {
+            rows: results.map(function (r) {
+              return { apptId: r.apptId, appt: r.appt, state: r.state, text: r.text, detail: r.detail, now: r.now || null };
+            }),
+            finishedAt: new Date(),
+            seen: false,
+          };
+          emit({ type: 'done', rows: results, rereadFailed: rereadFailed });
+          if (!onScreen) return;
+          // Re-render the card so the panel shows athena's state now.
+          if (currentPatient) { renderAppointmentsCard(currentPatient); wireCollapsibleCards(); }
+        }, CIO_TIMING.rereadMs);
+      }
+      next();
+    }, CIO_TIMING.checkMs);
+    return ctl;
+  }
+
+  function cioCountsLine(rows) {
+    var c = { updated: 0, unchanged: 0, failed: 0, skipped: 0, uncertain: 0 };
+    rows.forEach(function (r) { if (c[r.state] != null) c[r.state] += 1; });
+    var parts = [c.updated + ' changed'];
+    if (c.unchanged) parts.push(c.unchanged + ' unchanged');
+    if (c.failed) parts.push(c.failed + ' not changed');
+    if (c.skipped) parts.push(c.skipped + ' skipped');
+    if (c.uncertain) parts.push(c.uncertain + ' uncertain');
+    return { text: parts.join(' · '), counts: c };
+  }
+
+  // A result row, read-only — used by the run view and by the "finished while
+  // you were away" block on the Appointments card (D-53).
+  function cioRenderResultRow(st, r) {
+    setRunResultState(st.result, r.state, r.text, { chip: true });
+    // A changed appointment shows the order it now carries in athena.
+    if (r.state === 'updated' && r.now) st.insLine.textContent = insuranceLineText(r.now);
+    if (r.detail) { st.detail.textContent = r.detail; st.detail.style.display = 'block'; }
+    else { st.detail.textContent = ''; st.detail.style.display = 'none'; }
+  }
+
+  function cioButton(text, variant) {
+    var b = el('button', null, text);
+    b.type = 'button';
+    var primary = variant !== 'secondary';
+    css(b, {
+      background: primary ? THEME.navy : '#fff', color: primary ? '#fff' : THEME.navy,
+      border: '1px solid ' + THEME.navy, borderRadius: '8px', padding: '10px 16px', minHeight: '44px',
+      fontSize: '13px', fontWeight: '600', cursor: 'pointer', fontFamily: 'inherit',
+    });
+    return b;
+  }
+  function cioSetEnabled(b, on) {
+    b.disabled = !on;
+    css(b, { opacity: on ? '1' : '0.5', cursor: on ? 'pointer' : 'default' });
+  }
+  function cioNotice(kind, text) {
+    // kind: 'danger' | 'warning' | 'info' | 'success'
+    var tones = {
+      danger: ['var(--danger-bg)', 'var(--danger-fg)', 'var(--danger-border)'],
+      warning: ['var(--warning-bg)', '#9a3412', 'var(--warning-border)'],
+      info: ['var(--info-bg)', 'var(--info-fg)', 'var(--info-border)'],
+      success: ['var(--success-bg)', 'var(--success-fg)', 'var(--success-border)'],
+    }[kind] || ['#fff', THEME.slate900, THEME.border];
+    var n = el('div', 'cio-notice cio-notice-' + kind, text);
+    n.setAttribute('role', kind === 'danger' ? 'alert' : 'status');
+    css(n, {
+      background: tones[0], color: tones[1], border: '1px solid ' + tones[2], borderRadius: '8px',
+      padding: '10px 12px', fontSize: '13px', fontWeight: '600', lineHeight: '1.4', marginBottom: '12px',
+    });
+    return n;
+  }
+
+  // opts (all optional): { order: { primary, secondary } of { insuranceId },
+  // appointmentIds: [ids chosen on open], source: 'button' | 'offer' |
+  // 'demote' } — the Insurance modal's offer (D-212) and demote (D-214) open
+  // the flow with the new order filled in and, for the offer, the
+  // appointments that don't match it already chosen. Staff still confirm.
+  function openChangeInsuranceOrder(opts) {
+    opts = (opts && typeof opts === 'object' && !opts.target) ? opts : {};
+    if (!currentPatient) return;
+    if (cioUnavailableReason()) return;
     var p = currentPatient;
+    var pid = currentApptPid();
     var prevFocus = document.activeElement;
-    var running = false;       // phase 2 in flight — closes are refused
-    var appliedAny = false;    // at least one row mutated — close re-renders the card
-    var seqTimer = null;
-    // Gap closed 2026-08-13 (Craig): this modal writes the SAME per-appointment
-    // athena insurance data as the Insurance modal's Appointments tab, which
-    // notifies athenaOne on close — this one never did (the single notify call
-    // site lived in the post-modal family only). Same pattern as
-    // postModalCloseNotify: armed at settle, fired ONCE on any close path,
-    // context-guarded so a patient switch between settle and close sends
-    // nothing. A mid-run switch never arms it (finish() is never reached).
+    var timers = [];
+    var runCtl = null;
+    var running = false;
     var closeNotify = null;
-    var runPatientId = null;
-    var appliedIds = [];
+    var readAttempt = 0;
+    var checkAttempt = 0;
+
+    // Flow state.
+    var listRows = [];          // the live read's listed rows (as staff saw them)
+    var chosen = {};            // appt id -> true
+    var order = { primaryId: '', secondaryId: '' };   // '' = not chosen; secondary 'NONE' = None
+    (opts.appointmentIds || []).forEach(function (id) { chosen[id] = true; });
+    if (opts.order && opts.order.primary && opts.order.primary.insuranceId) {
+      order.primaryId = opts.order.primary.insuranceId;
+      order.secondaryId = (opts.order.secondary && opts.order.secondary.insuranceId) || 'NONE';
+    }
+    var accepted = {};          // policy id -> true once staff said "Use anyway"
 
     var overlay = el('div');
+    overlay.className = 'cio-overlay';
     css(overlay, {
       position: 'fixed', inset: '0', background: 'rgba(15, 23, 42, 0.55)',
       display: 'flex', alignItems: 'center', justifyContent: 'center',
-      padding: '24px', zIndex: '1000', overflowY: 'auto',
+      padding: '16px', zIndex: '1100', overflowY: 'auto',
     });
     var dialog = el('div');
     dialog.setAttribute('role', 'dialog');
     dialog.setAttribute('aria-modal', 'true');
-    dialog.setAttribute('aria-label', 'Apply insurance updates');
+    dialog.setAttribute('aria-label', 'Change insurance order');
+    dialog.id = 'cio-dialog';
+    dialog.setAttribute('data-source', opts.source || 'button');
     css(dialog, {
-      background: '#ffffff', borderRadius: '12px', width: '100%', maxWidth: '600px',
-      maxHeight: '90vh', display: 'flex', flexDirection: 'column',
+      background: '#ffffff', borderRadius: '12px', width: '100%', maxWidth: 'min(760px, 100%)',
+      maxHeight: '92vh', display: 'flex', flexDirection: 'column', minWidth: '0',
       boxShadow: '0 20px 45px rgba(0,0,0,0.28)', color: THEME.slate900, fontFamily: 'inherit',
     });
 
-    // forceClose bypasses the running guard (mid-sequence patient switch);
-    // closeModal is the user-facing close (refused during the run — the
-    // footer is disabled, and Esc/overlay honor the same rule).
+    function later(fn, ms) { var t = setTimeout(fn, ms); timers.push(t); return t; }
+    function clearTimers() { timers.forEach(clearTimeout); timers = []; }
+
     function forceClose() {
-      deregisterCloser(); // 27B: idempotent — no-op when the registry already cleared it
-      if (seqTimer) { clearTimeout(seqTimer); seqTimer = null; }
+      deregisterCloser();
+      clearTimers();
+      // The run carries on in FrontRunner (D-53); only the UI detaches.
+      if (runCtl) runCtl.listener = null;
       document.removeEventListener('keydown', onKey);
       if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
       if (prevFocus && typeof prevFocus.focus === 'function') prevFocus.focus();
-      // The card re-renders so applied insurance is visible immediately (the
-      // detail modals + Post Data tab read the same working copy).
-      if (appliedAny && currentPatient) {
-        renderAppointmentsCard(currentPatient);
-        wireCollapsibleCards();
-      }
-      // Fired once, whatever the close path (Done/X-less Esc/overlay/registry
-      // force-close) — the guard inside skips it when the patient switched.
-      if (typeof closeNotify === 'function') {
-        var fn = closeNotify;
-        closeNotify = null;
-        fn();
-      }
+      if (typeof closeNotify === 'function') { var fn = closeNotify; closeNotify = null; fn(); }
     }
-    function closeModal() {
-      if (running) return;
-      forceClose();
-    }
+    function closeModal() { if (running) return; forceClose(); }
     function onKey(e) {
       if (e.key === 'Escape' && document.body.lastElementChild === overlay) closeModal();
     }
     overlay.addEventListener('click', function (e) { if (e.target === overlay) closeModal(); });
     document.addEventListener('keydown', onKey);
-    // 27B: register the RUN-GUARD-BYPASSING closer — a patient switch must
-    // close even mid-run. The 25D runPatientId bail-outs still stop the
-    // sequential engine; the registry complements them, it does not replace
-    // them (forceClose also clears seqTimer).
     var deregisterCloser = registerModalCloser(forceClose);
 
     // --- header (shared shell) ---
     var head = el('div');
     css(head, {
-      flex: 'none', display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-      gap: '12px', padding: '16px 20px', color: '#ffffff',
-      borderTopLeftRadius: '12px', borderTopRightRadius: '12px',
-      backgroundImage: THEME.navyGradient,
+      flex: 'none', padding: '14px 16px', color: '#ffffff',
+      borderTopLeftRadius: '12px', borderTopRightRadius: '12px', backgroundImage: THEME.navyGradient,
     });
-    var headText = el('div');
-    var hTitle = el('div', null, 'Apply insurance updates');
-    css(hTitle, { fontSize: '16px', fontWeight: '700' });
-    var hSub = el('div', null, identitySubLine(p));
-    css(hSub, { fontSize: '12px', color: 'rgba(255,255,255,0.78)', marginTop: '2px' });
-    headText.appendChild(hTitle); headText.appendChild(hSub);
-    head.appendChild(headText);
+    var hTitle = el('div', null, 'Change insurance order');
+    css(hTitle, { fontFamily: 'Manrope, Inter, sans-serif', fontSize: '16px', fontWeight: '600' });
+    var hSub = el('div', 'cio-step-label', '');
+    css(hSub, { fontSize: '12px', color: 'rgba(255,255,255,0.85)', marginTop: '2px' });
+    var hWho = el('div', null, identitySubLine(p));
+    css(hWho, { fontSize: '12px', color: 'rgba(255,255,255,0.78)', marginTop: '2px' });
+    head.appendChild(hTitle); head.appendChild(hWho); head.appendChild(hSub);
 
-    // --- body ---
     var body = el('div');
-    css(body, { flex: '1', minHeight: '0', overflowY: 'auto', padding: '20px', background: '#ffffff' });
-
-    function sectionHeading(text) {
-      var h = el('div', null, text);
-      css(h, {
-        fontSize: '12px', fontWeight: '700', color: THEME.slate500,
-        textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: '8px',
-      });
-      return h;
-    }
-
-    // --- 1. What will be applied — the session's insurance as it now stands ---
-    body.appendChild(sectionHeading('What will be applied'));
-    var sumBox = el('div');
-    css(sumBox, {
-      border: '1px solid ' + THEME.border, borderRadius: '8px', padding: '12px 14px',
-      background: THEME.inset, display: 'flex', flexDirection: 'column', gap: '6px',
-    });
-    function sumLine(rank, cov) {
-      var line = el('div');
-      css(line, { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', fontSize: '13px' });
-      var tag = el('span', null, rank);
-      css(tag, {
-        fontSize: '12px', fontWeight: '700', color: THEME.slate500,
-        textTransform: 'uppercase', letterSpacing: '0.05em', flex: '0 0 auto',
-      });
-      var payer = el('span', null, cov.payer);
-      css(payer, { fontWeight: '600', color: THEME.slate900 });
-      var member = el('span', null, 'Member ID ' + cov.memberId);
-      css(member, { fontFamily: THEME.mono, fontSize: '12px', color: THEME.slate500, marginLeft: 'auto' });
-      line.appendChild(tag); line.appendChild(payer); line.appendChild(member);
-      return line;
-    }
-    if (current.primary) sumBox.appendChild(sumLine('Primary', current.primary));
-    if (current.secondary) sumBox.appendChild(sumLine('Secondary', current.secondary));
-    var srcLine = el('div', null, current.source);
-    css(srcLine, { fontSize: '12px', color: THEME.slate500, fontStyle: 'italic' });
-    sumBox.appendChild(srcLine);
-    body.appendChild(sumBox);
-
-    // --- 2. Appointment checkbox rows (23B/Post-Data row style) ---
-    var apptHead = sectionHeading('Appointments');
-    css(apptHead, { marginTop: '20px' });
-    body.appendChild(apptHead);
-    // Phase-3 summary slot — empty until the sequence settles.
-    var summaryStatus = el('div');
-    summaryStatus.setAttribute('role', 'status');
-    summaryStatus.setAttribute('aria-live', 'polite');
-    css(summaryStatus, { display: 'none', marginBottom: '10px' });
-    body.appendChild(summaryStatus);
-
-    var rowsWrap = el('div');
-    css(rowsWrap, { display: 'flex', flexDirection: 'column', gap: '8px' });
-    // 26B: rows come from the SHARED select-phase engine (rule + row builder
-    // extracted to module level) — the Post Data modal's Appointments tab
-    // renders from the exact same functions. updateApplyLabel is a hoisted
-    // function declaration below, so it is safe to reference here.
-    var rowStates = [];
-    sortedAppointments().forEach(function (a) {
-      var st = buildAppointmentSelectRow(a, { onChange: updateApplyLabel });
-      rowsWrap.appendChild(st.row);
-      rowStates.push(st);
-    });
-    body.appendChild(rowsWrap);
-
-    // --- footer: Cancel + Apply to N selected ---
+    body.className = 'cio-body';
+    css(body, { flex: '1', minHeight: '0', overflowY: 'auto', padding: '16px', background: '#ffffff' });
     var footer = el('div');
+    footer.className = 'cio-footer';
     css(footer, {
-      flex: 'none', display: 'flex', justifyContent: 'flex-end', gap: '10px',
-      padding: '14px 20px', borderTop: '1px solid ' + THEME.border, background: '#ffffff',
+      flex: 'none', display: 'flex', justifyContent: 'flex-end', alignItems: 'center', flexWrap: 'wrap', gap: '10px',
+      padding: '12px 16px', borderTop: '1px solid ' + THEME.border, background: '#ffffff',
       borderBottomLeftRadius: '12px', borderBottomRightRadius: '12px',
     });
-    var cancel = el('button', null, 'Cancel'); cancel.type = 'button';
-    css(cancel, {
-      background: '#fff', color: THEME.navy, border: '1px solid ' + THEME.navy,
-      borderRadius: '8px', padding: '8px 18px', fontSize: '13px', fontWeight: '600',
-      cursor: 'pointer', fontFamily: 'inherit',
-    });
-    cancel.addEventListener('click', closeModal);
-    var applyBtn = el('button'); applyBtn.type = 'button';
-    css(applyBtn, {
-      background: THEME.navy, color: '#fff', border: '1px solid ' + THEME.navy,
-      borderRadius: '8px', padding: '8px 18px', fontSize: '13px', fontWeight: '600',
-      cursor: 'pointer', fontFamily: 'inherit',
-    });
-    function selectedStates() {
-      return rowStates.filter(function (st) { return st.cb.checked && !st.cb.disabled; });
-    }
-    function updateApplyLabel() {
-      var n = selectedStates().length;
-      applyBtn.textContent = 'Apply to ' + n + ' selected';
-      applyBtn.disabled = n === 0;
-      css(applyBtn, { opacity: n === 0 ? '0.5' : '1', cursor: n === 0 ? 'default' : 'pointer' });
-    }
-    updateApplyLabel();
-    footer.appendChild(cancel);
-    footer.appendChild(applyBtn);
 
-    // 26D: delegates to the SHARED run-result styler (also used by the Post
-    // Data modal's posting phase) — labels stay 25D's Updating…/Updated/Failed.
-    function setResult(st, kind) {
-      setRunResultState(st.result, kind,
-        kind === 'pending' ? 'Updating\u2026' : kind === 'updated' ? 'Updated' : 'Failed');
+    function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+    function heading(text) {
+      var h = el('div', null, text);
+      css(h, { fontFamily: 'Manrope, Inter, sans-serif', fontSize: '14px', fontWeight: '600', color: THEME.slate900, marginBottom: '8px' });
+      return h;
     }
+    function muted(text) {
+      var m = el('div', null, text);
+      css(m, { fontSize: '12px', color: THEME.slate500, marginBottom: '10px', lineHeight: '1.4' });
+      return m;
+    }
+    function step(label) { hSub.textContent = label; dialog.setAttribute('data-step', label.split(' ')[1] || label); }
 
-    // --- Phase 2: the sequential per-appointment apply ---
-    applyBtn.addEventListener('click', function () {
-      if (running || applyBtn.disabled) return;
-      var sel = selectedStates();
-      if (!sel.length) return;
-      running = true;
-      // Disable the footer for the run — the simplest honest behavior (no
-      // mid-sequence cancel); every checkbox locks too.
-      cancel.disabled = true; applyBtn.disabled = true;
-      css(cancel, { opacity: '0.5', cursor: 'default' });
-      css(applyBtn, { opacity: '0.5', cursor: 'default' });
-      rowStates.forEach(function (st) { st.cb.disabled = true; });
-
-      runPatientId = currentAthenaContext && currentAthenaContext.patientId;
-      appliedIds = [];
-      var results = [];
-      var idx = 0;
-      function step() {
-        if (idx >= sel.length) { finish(results); return; }
-        var st = sel[idx];
-        setResult(st, 'pending'); // this row's INDIVIDUAL call is in flight
-        seqTimer = setTimeout(function () {
-          seqTimer = null;
-          // Mid-sequence patient switch: stop IMMEDIATELY — no further
-          // mutations. Already-applied rows stay applied (the switch re-seed
-          // wiped the working copy anyway); close outright, 25C-style.
-          if (!currentAthenaContext || currentAthenaContext.patientId !== runPatientId) {
-            running = false;
-            appliedAny = false; // reseed already replaced the working copy
-            forceClose();
-            return;
-          }
-          // Deterministic mock: every call succeeds. 'failed' stays a REAL
-          // code path (R-25 pending/success/failed) so a live failure is a
-          // data change here, not a redesign.
-          var outcome = 'updated';
-          if (outcome === 'updated') {
-            applyInsuranceUpdateToAppointment(st.appt, current);
-            appliedAny = true;
-            appliedIds.push(st.appt.id);
-            st.insLine.textContent = insuranceLineText(st.appt);
-          }
-          setResult(st, outcome);
-          results.push(outcome);
-          idx += 1;
-          step();
-        }, 600);
+    // ---------------- Step 1: choose appointments ----------------
+    function startRead() {
+      clearTimers();
+      readAttempt += 1;
+      step('Step 1 of 4 · Choose appointments');
+      clear(body); clear(footer);
+      var loading = el('div', 'cio-loading', 'Loading appointments from NextGen…');
+      css(loading, { fontSize: '13px', color: THEME.slate500, fontStyle: 'italic', padding: '8px 0' });
+      body.appendChild(loading);
+      var cancel = cioButton('Cancel', 'secondary');
+      cancel.addEventListener('click', closeModal);
+      footer.appendChild(cancel);
+      var slow = cioDemoMode() === 'slow' && readAttempt === 1;
+      later(function () { loading.textContent = 'Still loading from NextGen…'; }, CIO_TIMING.stillLoadingMs);
+      later(function () {
+        // 20 s: stop waiting (D-179). A late answer is ignored.
+        renderReadFailure('Appointments couldn’t be loaded');
+      }, CIO_TIMING.cutoffMs);
+      if (slow) return; // the answer never arrives inside the cutoff
+      later(function () {
+        clearTimers();
+        if (String(currentApptPid()) !== String(pid)) { forceClose(); return; }
+        var read = athenaReadAppointmentList(pid);
+        // Opening the flow forces a live read; the panel shows it too.
+        setAppointmentsFromRead(read);
+        if (!read.complete) {
+          renderReadFailure('Some appointments couldn’t be loaded — retry');
+          return;
+        }
+        listRows = sortedAppointments(cioListedAppointments(read.rows));
+        if (!listRows.length) { renderReadFailure('No appointments to change', true); return; }
+        renderChoose();
+      }, CIO_TIMING.readMs);
+    }
+    function renderReadFailure(text, noRetry) {
+      clearTimers();
+      clear(body); clear(footer);
+      body.appendChild(cioNotice(noRetry ? 'info' : 'danger', text));
+      var cancel = cioButton('Close', 'secondary');
+      cancel.addEventListener('click', closeModal);
+      footer.appendChild(cancel);
+      if (!noRetry) {
+        var retry = cioButton('Retry');
+        retry.className = 'cio-retry';
+        retry.addEventListener('click', startRead);
+        footer.appendChild(retry);
       }
-      step();
-    });
-
-    // --- Phase 3: settled summary + Done footer ---
-    function finish(results) {
-      running = false;
-      // Arm the close-time notify — athena data changed, so athenaOne gets the
-      // documented reload command once the user has dismissed the results.
-      closeNotify = function () {
-        if (!currentAthenaContext || currentAthenaContext.patientId !== runPatientId) return;
-        try {
-          window.AthenaMessaging.notifyPatientDataChange({
-            // ATHENA context id, not the FRHC profile id (see the post-modal
-            // family's note — same 2026-08-13 fix).
-            athenaPatientId: runPatientId,
-            postedAppointments: appliedIds.slice(),
-          });
-        } catch (e) { /* no-op outside athenaOne */ }
-      };
-      var updated = results.filter(function (r) { return r === 'updated'; }).length;
-      var failed = results.filter(function (r) { return r === 'failed'; }).length;
-      summaryStatus.textContent = updated + ' updated \u00B7 ' + failed + ' failed';
-      css(summaryStatus, {
-        display: 'block', fontSize: '12px', fontWeight: '700',
-        color: failed ? '#dc2626' : '#16a34a',
-        background: failed ? 'rgba(220,38,38,0.08)' : 'rgba(22,163,74,0.08)',
-        border: '1px solid ' + (failed ? 'rgba(220,38,38,0.35)' : 'rgba(22,163,74,0.35)'),
-        borderRadius: '6px', padding: '7px 10px',
-      });
-      while (footer.firstChild) footer.removeChild(footer.firstChild);
-      var done = el('button', null, 'Done'); done.type = 'button';
-      css(done, {
-        background: THEME.navy, color: '#fff', border: '1px solid ' + THEME.navy,
-        borderRadius: '8px', padding: '8px 18px', fontSize: '13px', fontWeight: '600',
-        cursor: 'pointer', fontFamily: 'inherit',
-      });
-      done.addEventListener('click', closeModal);
-      footer.appendChild(done);
-      done.focus();
     }
+
+    function renderChoose() {
+      step('Step 1 of 4 · Choose appointments');
+      clear(body); clear(footer);
+      body.appendChild(heading('Choose appointments'));
+      var w = cioWindow();
+      body.appendChild(muted('Appointments that aren’t cancelled, ' + fmtRunDate(w.start) + ' to ' + fmtRunDate(w.end) +
+        '. The new order applies only to the ones you choose.'));
+      var bar = el('div');
+      css(bar, { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap', marginBottom: '8px' });
+      var allLabel = el('label');
+      css(allLabel, { display: 'inline-flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: '600', cursor: 'pointer', minHeight: '44px' });
+      var all = el('input'); all.type = 'checkbox'; all.className = 'cio-select-all';
+      css(all, { width: '16px', height: '16px', accentColor: THEME.navy });
+      allLabel.appendChild(all); allLabel.appendChild(el('span', null, 'Select all'));
+      var count = el('span', 'cio-chosen-count', '');
+      css(count, { fontSize: '12px', color: THEME.slate500 });
+      bar.appendChild(allLabel); bar.appendChild(count);
+      body.appendChild(bar);
+      var wrap = el('div');
+      css(wrap, { display: 'flex', flexDirection: 'column', gap: '8px' });
+      var states = listRows.map(function (a) {
+        var st = buildAppointmentSelectRow(a, { onChange: function () { chosen[a.id] = st.cb.checked; refresh(); } });
+        st.cb.checked = !!chosen[a.id];
+        st.cb.classList.add('cio-appt');
+        wrap.appendChild(st.row);
+        return st;
+      });
+      body.appendChild(wrap);
+      var cancel = cioButton('Cancel', 'secondary');
+      cancel.addEventListener('click', closeModal);
+      var nextBtn = cioButton('Next');
+      nextBtn.className = 'cio-next';
+      nextBtn.addEventListener('click', function () { if (!nextBtn.disabled) renderOrder(); });
+      footer.appendChild(cancel); footer.appendChild(nextBtn);
+      var choosable = states.filter(function (st) { return !st.cb.disabled; });
+      all.addEventListener('change', function () {
+        choosable.forEach(function (st) { st.cb.checked = all.checked; chosen[st.appt.id] = all.checked; });
+        refresh();
+      });
+      function refresh() {
+        var n = choosable.filter(function (st) { return st.cb.checked; }).length;
+        all.checked = n > 0 && n === choosable.length;
+        count.textContent = n + ' of ' + choosable.length + ' chosen';
+        cioSetEnabled(nextBtn, n > 0);
+      }
+      refresh();
+    }
+    function chosenRows() {
+      return listRows.filter(function (a) { return chosen[a.id] && appointmentChoosability(a).choosable; });
+    }
+
+    // ---------------- Step 2: set the new order ----------------
+    function renderOrder() {
+      step('Step 2 of 4 · Set the new order');
+      clear(body); clear(footer);
+      var policies = cioActivePolicies();
+      body.appendChild(heading('Set the new order'));
+      var n = chosenRows().length;
+      body.appendChild(muted('One order for the ' + n + (n === 1 ? ' appointment' : ' appointments') +
+        ' you chose. The patient’s policies themselves don’t change.'));
+
+      // The patient's active policies with their last eligibility result.
+      var polList = el('div', 'cio-policies');
+      css(polList, { display: 'flex', flexDirection: 'column', gap: '6px', marginBottom: '14px' });
+      policies.forEach(function (pol) {
+        var r = el('div', 'cio-policy');
+        r.setAttribute('data-insurance-id', pol.insuranceId);
+        css(r, {
+          display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: '0',
+          border: '1px solid ' + THEME.borderSoft, borderRadius: '8px', padding: '8px 10px',
+        });
+        var name = el('span', null, cioPolicyLabel(pol));
+        css(name, { fontSize: '13px', fontWeight: '600', color: THEME.slate900, flex: '1', minWidth: '0', overflowWrap: 'anywhere' });
+        var caution = cioEligibilityCaution(pol);
+        var chip = el('span', caution ? 'badge badge-caution' : 'badge badge-green', cioEligibilityLabel(pol));
+        chip.classList.add('cio-elig-chip');
+        r.appendChild(name); r.appendChild(chip);
+        polList.appendChild(r);
+      });
+      body.appendChild(polList);
+
+      function picker(label, cls, options) {
+        var wrap = el('label');
+        css(wrap, { display: 'flex', flexDirection: 'column', gap: '4px', marginBottom: '10px', minWidth: '0' });
+        var lab = el('span', null, label);
+        css(lab, { fontSize: '12px', fontWeight: '600', color: THEME.slate500 });
+        var sel = el('select');
+        sel.className = cls;
+        css(sel, {
+          width: '100%', minHeight: '44px', padding: '8px 10px', border: '1px solid ' + THEME.borderInput,
+          borderRadius: '8px', fontSize: '13px', fontFamily: 'inherit', color: THEME.slate900, background: '#fff',
+        });
+        options.forEach(function (o) {
+          var opt = el('option', null, o.text); opt.value = o.value; sel.appendChild(opt);
+        });
+        wrap.appendChild(lab); wrap.appendChild(sel);
+        return { wrap: wrap, sel: sel };
+      }
+      var polOpts = policies.map(function (pol) {
+        return { value: pol.insuranceId, text: cioPolicyLabel(pol) + ' — ' + cioEligibilityLabel(pol) };
+      });
+      var prim = picker('Primary', 'cio-primary', [{ value: '', text: 'Choose a policy' }].concat(polOpts));
+      var sec = picker('Secondary', 'cio-secondary',
+        [{ value: '', text: 'Choose a policy or None' }, { value: 'NONE', text: 'None (primary only)' }].concat(polOpts));
+      body.appendChild(prim.wrap);
+      var primPrompt = el('div'); body.appendChild(primPrompt);
+      body.appendChild(sec.wrap);
+      var secPrompt = el('div'); body.appendChild(secPrompt);
+      prim.sel.value = order.primaryId;
+      sec.sel.value = order.secondaryId;
+      // An order filled in by the caller (the Insurance modal's offer or
+      // demote) holds only policies that are still active: a value the
+      // pickers don't offer is dropped rather than kept out of sight.
+      if (prim.sel.value !== order.primaryId) order.primaryId = prim.sel.value;
+      if (sec.sel.value !== order.secondaryId) order.secondaryId = sec.sel.value;
+
+      var back = cioButton('Back', 'secondary');
+      back.addEventListener('click', renderChoose);
+      var nextBtn = cioButton('Next');
+      nextBtn.className = 'cio-next';
+      nextBtn.addEventListener('click', function () { if (!nextBtn.disabled) renderConfirm(); });
+      footer.appendChild(back); footer.appendChild(nextBtn);
+
+      var pending = { primary: null, secondary: null };
+      // D-183: a policy whose last eligibility result isn't Active (or that was
+      // never checked) shows its status and asks "Use anyway"; declining puts
+      // the picker back — nothing changes.
+      function ask(slot, sel, promptEl, prevValue) {
+        var id = sel.value;
+        var pol = id && id !== 'NONE' ? cioPolicyById(id) : null;
+        var caution = pol ? cioEligibilityCaution(pol) : null;
+        clear(promptEl);
+        if (!pol || !caution || accepted[id]) { commit(slot, id); return; }
+        pending[slot] = { id: id, prev: prevValue };
+        var box = el('div', 'cio-use-anyway');
+        box.setAttribute('role', 'alertdialog');
+        box.setAttribute('aria-label', 'Eligibility not confirmed');
+        css(box, {
+          background: 'var(--warning-bg)', border: '1px solid var(--warning-border)', borderRadius: '8px',
+          padding: '10px 12px', marginBottom: '10px',
+        });
+        var msg = el('div', null, pol.payer + ' — ' + (pol.lastEligibility
+          ? 'last eligibility result: ' + caution + ' (' + fmtRunDate(pol.lastEligibility.date) + ').'
+          : 'Eligibility not checked.') + ' Use it as ' + slot + ' anyway?');
+        css(msg, { fontSize: '13px', fontWeight: '600', color: '#9a3412', marginBottom: '8px', lineHeight: '1.4' });
+        var row = el('div');
+        css(row, { display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'flex-end' });
+        var no = cioButton('Choose another', 'secondary'); no.className = 'cio-decline';
+        var yes = cioButton('Use anyway'); yes.className = 'cio-use-anyway-btn';
+        no.addEventListener('click', function () {
+          pending[slot] = null;
+          sel.value = prevValue;
+          clear(promptEl);
+          refresh();
+        });
+        yes.addEventListener('click', function () {
+          accepted[id] = true;
+          pending[slot] = null;
+          clear(promptEl);
+          commit(slot, id);
+        });
+        row.appendChild(no); row.appendChild(yes);
+        box.appendChild(msg); box.appendChild(row);
+        promptEl.appendChild(box);
+        refresh();
+      }
+      function commit(slot, id) {
+        if (slot === 'primary') {
+          order.primaryId = id;
+          // The secondary can't equal the primary.
+          if (order.secondaryId === id) { order.secondaryId = ''; sec.sel.value = ''; clear(secPrompt); }
+        } else {
+          order.secondaryId = id;
+        }
+        refresh();
+      }
+      var prevPrim = prim.sel.value;
+      var prevSec = sec.sel.value;
+      prim.sel.addEventListener('change', function () {
+        var was = prevPrim; prevPrim = prim.sel.value;
+        if (prim.sel.value === '') { order.primaryId = ''; clear(primPrompt); refresh(); return; }
+        ask('primary', prim.sel, primPrompt, was);
+      });
+      sec.sel.addEventListener('change', function () {
+        var was = prevSec; prevSec = sec.sel.value;
+        if (sec.sel.value === '' || sec.sel.value === 'NONE') { order.secondaryId = sec.sel.value; clear(secPrompt); refresh(); return; }
+        ask('secondary', sec.sel, secPrompt, was);
+      });
+      function refresh() {
+        prevPrim = prim.sel.value; prevSec = sec.sel.value;
+        // The primary's policy is never offered as the secondary.
+        Array.prototype.forEach.call(sec.sel.options, function (o) {
+          o.disabled = !!o.value && o.value !== 'NONE' && o.value === order.primaryId;
+        });
+        var ok = !!order.primaryId && !!order.secondaryId && !pending.primary && !pending.secondary &&
+          order.secondaryId !== order.primaryId;
+        cioSetEnabled(nextBtn, ok);
+      }
+      refresh();
+      // A filled-in policy still gets D-183's question: one whose last
+      // eligibility result warns asks "Use anyway" exactly as if staff had
+      // picked it.
+      if (order.primaryId) ask('primary', prim.sel, primPrompt, '');
+      if (order.secondaryId && order.secondaryId !== 'NONE') ask('secondary', sec.sel, secPrompt, '');
+    }
+    function newOrderPtrs() {
+      return {
+        primary: cioPolicyPtr(order.primaryId),
+        secondary: order.secondaryId && order.secondaryId !== 'NONE' ? cioPolicyPtr(order.secondaryId) : null,
+      };
+    }
+
+    // ---------------- Step 3: confirm ----------------
+    function renderConfirm(errorText) {
+      step('Step 3 of 4 · Confirm');
+      clear(body); clear(footer);
+      if (errorText) body.appendChild(cioNotice('danger', errorText));
+      body.appendChild(heading('Confirm the change'));
+      body.appendChild(muted('Nothing is changed in NextGen until you confirm.'));
+      var nw = newOrderPtrs();
+      var list = el('div', 'cio-confirm-list');
+      css(list, { display: 'flex', flexDirection: 'column', gap: '8px' });
+      chosenRows().forEach(function (a) {
+        var card = el('div', 'cio-confirm-row');
+        card.setAttribute('data-appt-id', a.id);
+        css(card, { border: '1px solid ' + THEME.borderSoft, borderRadius: '8px', padding: '10px 12px', minWidth: '0' });
+        var t = el('div', null, fmtRunDate(a.date) + ' · ' + a.time + ' · ' + a.type);
+        css(t, { fontSize: '13px', fontWeight: '600', marginBottom: '6px' });
+        card.appendChild(t);
+        var grid = el('div');
+        css(grid, { display: 'grid', gridTemplateColumns: '64px minmax(0, 1fr)', gap: '4px 10px', fontSize: '12px' });
+        function line(label, text, strong) {
+          var l = el('div', null, label); css(l, { color: THEME.slate500, fontWeight: '600' });
+          var v = el('div', null, text); css(v, { color: THEME.slate900, fontWeight: strong ? '600' : '400', overflowWrap: 'anywhere' });
+          grid.appendChild(l); grid.appendChild(v);
+        }
+        line('Current', cioOrderText(a.primary, a.secondary));
+        line('New', cioOrderText(nw.primary, nw.secondary), true);
+        card.appendChild(grid);
+        list.appendChild(card);
+      });
+      body.appendChild(list);
+      var cancel = cioButton('Cancel', 'secondary');
+      cancel.className = 'cio-cancel';
+      // D-187: Cancel goes back and changes nothing.
+      cancel.addEventListener('click', renderOrder);
+      var confirm = cioButton('Confirm');
+      confirm.className = 'cio-confirm';
+      confirm.addEventListener('click', function () {
+        if (confirm.disabled) return;
+        if (CIO_RUNS_IN_PROGRESS[String(pid)] || cioDemoMode() === 'in-progress') {
+          renderConfirm('A change is already in progress for this patient');
+          return;
+        }
+        startRun();
+      });
+      footer.appendChild(cancel); footer.appendChild(confirm);
+    }
+
+    // ---------------- Step 4: run and results ----------------
+    function startRun() {
+      checkAttempt += 1;
+      step('Step 4 of 4 · Results');
+      clear(body); clear(footer);
+      running = true;
+      var status = el('div', 'cio-run-status', 'Checking appointments in NextGen…');
+      status.setAttribute('role', 'status');
+      status.setAttribute('aria-live', 'polite');
+      css(status, { fontSize: '13px', fontWeight: '600', color: THEME.slate900, marginBottom: '10px' });
+      body.appendChild(status);
+      var wrap = el('div', 'cio-results');
+      css(wrap, { display: 'flex', flexDirection: 'column', gap: '8px' });
+      body.appendChild(wrap);
+      var rowsById = {};
+      var items = chosenRows().map(function (a) {
+        var st = buildAppointmentSelectRow(a, {});
+        st.cb.checked = true; st.cb.disabled = true;
+        css(st.cb, { display: 'none' });
+        st.row.classList.add('cio-result-row');
+        css(st.row, { cursor: 'default' });
+        setRunResultState(st.result, 'pending', 'Queued', { chip: true });
+        wrap.appendChild(st.row);
+        rowsById[a.id] = st;
+        return { appt: a, expectedKey: apptOrderKey(a) };
+      });
+      var closeBtn = cioButton('Done');
+      cioSetEnabled(closeBtn, false);
+      closeBtn.addEventListener('click', closeModal);
+      footer.appendChild(closeBtn);
+      var runPatientId = pid;
+      runCtl = cioStartRun(pid, items, {
+        primaryId: order.primaryId,
+        secondaryId: order.secondaryId === 'NONE' ? null : order.secondaryId,
+      }, function (evt) {
+        if (evt.type === 'checking') status.textContent = 'Checking appointments in NextGen…';
+        if (evt.type === 'blocked') {
+          running = false;
+          clear(body); clear(footer);
+          body.appendChild(cioNotice('danger', evt.kind === 'check-failed'
+            ? 'Appointments couldn’t be checked — nothing was changed. Retry'
+            : 'Some appointments couldn’t be checked — nothing was changed. Retry'));
+          var back = cioButton('Back', 'secondary');
+          back.addEventListener('click', function () { renderConfirm(); });
+          var retry = cioButton('Retry');
+          retry.className = 'cio-retry';
+          retry.addEventListener('click', function () {
+            if (CIO_RUNS_IN_PROGRESS[String(pid)]) { renderConfirm('A change is already in progress for this patient'); return; }
+            startRunRetry();
+          });
+          footer.appendChild(back); footer.appendChild(retry);
+          return;
+        }
+        if (evt.type === 'row') {
+          status.textContent = 'Changing appointments in NextGen — one at a time';
+          var st = rowsById[evt.row.apptId];
+          if (st) cioRenderResultRow(st, evt.row);
+        }
+        if (evt.type === 'settling') status.textContent = 'Re-reading appointments from NextGen…';
+        if (evt.type === 'done') {
+          running = false;
+          if (CIO_LAST_RUN[String(pid)]) CIO_LAST_RUN[String(pid)].seen = true;
+          evt.rows.forEach(function (r) { var st = rowsById[r.apptId]; if (st) cioRenderResultRow(st, r); });
+          var c = cioCountsLine(evt.rows);
+          status.textContent = c.text;
+          status.className = 'cio-run-status cio-run-summary';
+          var changedIds = evt.rows.filter(function (r) { return r.state === 'updated'; }).map(function (r) { return r.apptId; });
+          if (evt.rereadFailed) {
+            body.appendChild(cioNotice('warning', 'Appointments couldn’t be loaded — retry'));
+          }
+          var r24 = el('div', 'cio-footnote', 'Posted via FrontRunner. Changes appear in NextGen after a refresh.');
+          css(r24, { fontSize: '12px', color: THEME.slate500, marginTop: '12px' });
+          if (changedIds.length) body.appendChild(r24);
+          // Notify athenaOne once, on close (the Apply modal's pattern).
+          closeNotify = function () {
+            if (!currentAthenaContext || currentAthenaContext.patientId !== runPatientId) return;
+            if (!changedIds.length) return;
+            try {
+              window.AthenaMessaging.notifyPatientDataChange({
+                athenaPatientId: runPatientId,
+                postedAppointments: changedIds.slice(),
+              });
+            } catch (e) { /* no-op outside athenaOne */ }
+          };
+          cioSetEnabled(closeBtn, true);
+          closeBtn.focus();
+        }
+      }, checkAttempt > 1 ? checkAttempt - 1 : 0);
+    }
+    function startRunRetry() { startRun(); }
 
     dialog.appendChild(head); dialog.appendChild(body); dialog.appendChild(footer);
     overlay.appendChild(dialog);
     document.body.appendChild(overlay);
-    cancel.focus();
+    startRead();
+  }
+
+  // D-53: a run that finished while another patient was open shows on the
+  // Appointments card the next time this patient is opened — each
+  // appointment's outcome, uncertain ones included — until dismissed.
+  function cioAwayResultsBlock() {
+    var key = String(currentApptPid());
+    var last = CIO_LAST_RUN[key];
+    if (!last || last.seen) return null;
+    var box = el('div', 'cio-away-results');
+    css(box, {
+      marginTop: '12px', border: '1px solid ' + THEME.border, borderRadius: '8px', padding: '10px 12px',
+      background: THEME.inset, display: 'flex', flexDirection: 'column', gap: '8px',
+    });
+    var top = el('div');
+    css(top, { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' });
+    var title = el('div', null, 'Change insurance order finished: ' + cioCountsLine(last.rows).text);
+    css(title, { fontSize: '13px', fontWeight: '600', color: THEME.slate900 });
+    var dismiss = cioButton('Dismiss', 'secondary');
+    dismiss.addEventListener('click', function () {
+      last.seen = true;
+      if (box.parentNode) box.parentNode.removeChild(box);
+    });
+    top.appendChild(title); top.appendChild(dismiss);
+    box.appendChild(top);
+    last.rows.forEach(function (r) {
+      var st = buildAppointmentSelectRow(r.appt, {});
+      css(st.cb, { display: 'none' });
+      css(st.row, { cursor: 'default' });
+      cioRenderResultRow(st, r);
+      box.appendChild(st.row);
+    });
+    return box;
   }
 
   // 26B (course correction of 26A): the Post Data modal's Appointments tab is
@@ -3100,55 +6700,16 @@
   // Appointment-level swap is `FR-60` / ST-E8 (CORE-337), recreated from V1
   // `UpdateProcessor.cs:280/:332`.
   //
-  // plannedRepoint is the run-scoped record of a re-point: null when this modal
-  // is only editing fields or creating policies (the common case, which posts no
-  // appointment calls at all), or { movedPayer, from, to } when an existing
-  // policy changes rank. Reset with the rest of the per-modal state.
-  var plannedRepoint = null;
-
-  function buildAppointmentsPostTabDef() {
-    return {
-      key: 'appointments',
-      label: 'Appointments',
-      render: function (panel) {
-        // No re-point in this run → nothing to apply per appointment, and saying
-        // so is the honest render. Previously this tab always offered the whole
-        // appointment list and the run posted a PUT per checked row on ANY
-        // insurance delta; that behavior was confirmed unnecessary (see the
-        // ruling block above) and would bill athena writes nobody asked for.
-        if (!plannedRepoint) {
-          var none = el('div', null,
-            'No coverage-order change in this run — nothing to apply per appointment.');
-          css(none, { fontSize: '13px', fontWeight: '600', color: THEME.slate900, marginBottom: '6px' });
-          panel.appendChild(none);
-          var why = el('div', null,
-            'Field edits to a policy already on file reach future appointments on their own, because an ' +
-            'appointment stores a POINTER to the policy rather than a copy of it. A newly created policy is ' +
-            'applied by NextGen itself (the create carries updateappointments). Only changing WHICH policy is ' +
-            'primary vs secondary needs a per-appointment update — add or move a policy to see that here.');
-          css(why, { fontSize: '12px', color: THEME.slate500, lineHeight: '1.5' });
-          panel.appendChild(why);
-          return;
-        }
-        var header = el('div', null,
-          'Coverage order is changing (' + plannedRepoint.movedPayer + ': ' + plannedRepoint.from +
-          ' → ' + plannedRepoint.to + '). Select the future appointments to re-point:');
-        css(header, { fontSize: '13px', color: THEME.slate900, marginBottom: '10px' });
-        panel.appendChild(header);
-        var rowsWrap = el('div');
-        css(rowsWrap, { display: 'flex', flexDirection: 'column', gap: '8px' });
-        // The SHARED working copy (25B) — after a card "Refresh from athena"
-        // the walk-in appears here too. No in-body Submit: the footer Submit
-        // covers the whole modal; markForSubmit lets the 26D run capture collect the
-        // checked ids.
-        sortedAppointments().forEach(function (a) {
-          rowsWrap.appendChild(buildAppointmentSelectRow(a, { markForSubmit: true }).row);
-        });
-        panel.appendChild(rowsWrap);
-      },
-    };
-  }
-
+  // ⚠ 2026-11-14 (D-181 as amended by D-210, D-212, D-214; C-09): the post
+  // modals no longer re-point appointments AT ALL. The run-scoped
+  // `plannedRepoint` record, the Appointments tab's selectable list and the
+  // per-appointment steps of the posting run are REMOVED — every appointment
+  // change goes through Change insurance order (openChangeInsuranceOrder),
+  // which the Insurance modal opens from its header, from the post-success
+  // "Update appointments to match?" offer (D-212) and after a Demote add
+  // (D-214). Neither the Insurance modal nor the full Post Data modal has an
+  // Appointments tab (merged 2026-11-15: the change-insurance-order step had
+  // already removed it from Post Data, so its explanatory stand-in is gone).
   // Maps an appointment status to one of the existing theme badge variants.
   // (25B: + Cancelled -> amber; Scheduled stays the neutral badge.)
   function statusBadgeClass(status) {
@@ -3158,13 +6719,13 @@
     return 'badge';
   }
 
-  // STEP 31 (product decision of record, July 17): the COB swap — the
-  // "Insurance Order (COB)" control that reordered a patient's primary/secondary
-  // insurance — was REMOVED, not hidden. athena has a known inability to swap
-  // insurance order via its API; FrontRunner will pursue an alternative with
-  // athenahealth. Per the mock-honesty principle the app must not advertise a
-  // capability the product cannot deliver. If an athena mechanism materializes,
-  // the swap returns as a NEW step designed against it (see CHANGE-JOURNAL.md).
+  // STEP 31 (product decision of record, July 17) removed the "Insurance Order
+  // (COB)" control on the premise that athena "can't swap insurance order via
+  // its API". SUPERSEDED 2026-11-14: re-pointing each appointment with
+  // PUT /appointments/{id}/insurances is the mechanism (D-36, PST-18), and the
+  // control has returned as the NEW step designed against it — Change insurance
+  // order (openChangeInsuranceOrder; PM-58, PM-72, C-09). Patient-level coverage
+  // reorder is still not done (D-36). See CHANGE-JOURNAL.md.
 
   function buildPostModalImpl(p, opts) {
     opts = opts || {};
@@ -3175,10 +6736,23 @@
     // 26D: defensive — a freshly-built modal must never inherit a previous
     // modal's completion notify (showPostOverlay replaces without closing).
     postModalCloseNotify = null;
-    // Same defensive reset for the re-point record: a planned coverage-order
-    // change belongs to the modal that planned it. Inheriting it would offer
-    // appointment re-pointing in a modal where nothing is moving rank.
-    plannedRepoint = null;
+    // Item 6: the header message line's outcome setter (assigned when the
+    // action strip is built; null for modals without one).
+    var setActionMessage = null;
+    // Step 6: re-runs Check Eligibility exactly as its button does (set when
+    // the action strip is built; null for modals without that action).
+    var rerunEligibility = null;
+    var rerunDemographics = null;
+    var focusActionMessage = null;
+    // D-213: member-ID replaces staff confirmed, by tab key → the member ID
+    // value confirmed (a later edit of the value voids the confirmation).
+    var replaceConfirmed = {};
+    // 2026-11-14: policies added in this modal, by rank, until they post —
+    // what the create carries (D-210 apply choice) and what follows it (D-214
+    // demote). { payer, updateAppointments: bool, replaced: payer | null,
+    // demoted: { payer, insuranceId, toRank } | null }. Declared up here
+    // because the tab render loop's hoisted helpers read it.
+    var addedPolicies = {};
     var overlay = document.createElement('div');
     css(overlay, {
       position: 'fixed', inset: '0', background: 'rgba(15, 23, 42, 0.55)', display: 'none',
@@ -3196,7 +6770,7 @@
       // Step 11: cap at the athena embed iframe width (~600px) so the modal fits
       // within the embed rather than exceeding the app. width:100% + overlay
       // padding still shrinks it further inside a true 600px iframe.
-      background: '#fff', borderRadius: '12px', width: '100%', maxWidth: '600px', maxHeight: '90vh',
+      background: '#fff', borderRadius: '12px', width: '100%', maxWidth: 'min(760px, 100%)', maxHeight: '90vh',
       display: 'flex', flexDirection: 'column', overflow: 'hidden', boxShadow: '0 20px 45px rgba(0,0,0,0.28)',
     });
 
@@ -3295,9 +6869,15 @@
     var seqTimer = null;
     // Exposed so closePostModal can deterministically tear down any in-flight
     // refresh when the modal is dismissed mid-animation.
+    // Tab renderers (the M2 Demographic tab) register their own UI timers
+    // here (modalCtx.onTeardown) so a closed modal leaves none behind.
+    var tabTeardowns = [];
     overlay._cleanupLoading = function () {
       stopFrhcRefresh();
       if (seqTimer) { clearTimeout(seqTimer); seqTimer = null; }
+      var fns = tabTeardowns.slice();
+      tabTeardowns.length = 0;
+      fns.forEach(function (fn) { try { fn(); } catch (e) { /* teardown must not throw */ } });
     };
 
     // Optional action strip rendered just below the header and above the tab bar.
@@ -3322,6 +6902,37 @@
         // been verified by opening a form.
         onClick: function () { openAddInsuranceForm(); },
       });
+    }
+    // 2026-11-14 (D-36/D-181, C-09; handoff item 4): the Insurance modal's
+    // Appointments tab is GONE — re-pointing lives in Change insurance order,
+    // opened from here. Outlined like Add New Insurance (it runs no service).
+    // Disabled states come from story PM-58: one policy on file, or no
+    // non-cancelled appointments — each states its reason beside the strip.
+    var changeOrderBtn = null;
+    var changeOrderWhy = null;
+    if (opts.changeInsuranceOrder) {
+      headerActions = (headerActions || []).slice();
+      headerActions.push({
+        label: 'Change coverage order',
+        variant: 'outline',
+        id: 'insurance-change-insurance-order',
+        isChangeOrder: true,
+        onClick: function () {
+          // NextGen: patient-level coverage order (SC-WRT-05).
+          if (window.NextGenStates) window.NextGenStates.openCoverageOrder(currentPatient);
+        },
+      });
+    }
+    function refreshChangeOrderButton() {
+      if (!changeOrderBtn) return;
+      var av = changeInsuranceOrderAvailability();
+      changeOrderBtn.disabled = !av.enabled;
+      css(changeOrderBtn, av.enabled ? { opacity: '1', cursor: 'pointer' } : { opacity: '0.55', cursor: 'default' });
+      if (av.enabled) changeOrderBtn.removeAttribute('title'); else changeOrderBtn.title = av.reason;
+      if (changeOrderWhy) {
+        changeOrderWhy.textContent = av.enabled ? '' : 'Change insurance order: ' + av.reason;
+        changeOrderWhy.style.display = av.enabled ? 'none' : 'block';
+      }
     }
     var actionBar = null;
     if (headerActions && headerActions.length) {
@@ -3372,11 +6983,67 @@
       dismiss.addEventListener('click', function () { msgRow.style.display = 'none'; });
       msgRow.appendChild(actionMsg);
       msgRow.appendChild(dismiss);
+      // Item 6 (Craig, 2026-12-04): an action can REPLACE its message with its
+      // outcome — one place for one click's result — optionally with a
+      // follow-up button (Check Eligibility's "Review and post").
+      // 2026-12-05 (eligibility handoff, step 2): `follow` may also be a LIST
+      // of buttons, shown in order — the first filled, the rest outlined,
+      // unless a button sets variant: 'filled' | 'outlined' itself. A single
+      // button object renders exactly as before (same element, same place).
+      function followButton(follow, outlined) {
+        var fb = el('button', follow.className || null, follow.label);
+        fb.type = 'button';
+        css(fb, {
+          background: outlined ? '#fff' : THEME.navy, color: outlined ? THEME.navy : '#fff',
+          border: '1px solid ' + THEME.navy, borderRadius: '8px',
+          padding: '6px 14px', fontSize: '13px', fontWeight: '600', cursor: 'pointer', fontFamily: 'inherit',
+        });
+        // Demographic verification handoff: its new controls are at least
+        // 44px tall. Opt-in, so the existing follow buttons are unchanged.
+        if (follow.minHeight) css(fb, { minHeight: follow.minHeight });
+        fb.addEventListener('click', follow.onClick);
+        return fb;
+      }
+      setActionMessage = function (text, follow) {
+        while (actionMsg.firstChild) actionMsg.removeChild(actionMsg.firstChild);
+        if (!text) { msgRow.style.display = 'none'; return; }
+        var wrapMsg = el('div', 'header-action-msg-row');
+        css(wrapMsg, { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' });
+        var t = el('span', 'header-action-msg-text', text);
+        wrapMsg.appendChild(t);
+        if (Array.isArray(follow)) {
+          var follows = follow.filter(function (f) { return f && f.label; });
+          if (follows.length) {
+            var group = el('div', 'header-action-msg-buttons');
+            // marginLeft auto: when the group wraps under the text it stays on
+            // the right, where the single button sits.
+            css(group, { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginLeft: 'auto' });
+            follows.forEach(function (f, i) {
+              var outlined = f.variant ? f.variant === 'outlined' : i > 0;
+              group.appendChild(followButton(f, outlined));
+            });
+            wrapMsg.appendChild(group);
+          }
+        } else if (follow && follow.label) {
+          wrapMsg.appendChild(followButton(follow, false));
+        }
+        actionMsg.appendChild(wrapMsg);
+        css(actionMsg, { flex: '1' });
+        msgRow.style.display = 'flex';
+      };
 
+      // Step 6: "Try again" removes itself when the run starts, so focus
+      // moves to the message line (a live region) and is not lost.
+      actionMsg.setAttribute('tabindex', '-1');
+      css(actionMsg, { outline: 'none' });
+      focusActionMessage = function () { actionMsg.focus(); };
+
+      var actionReasons = [];
       headerActions.forEach(function (action) {
         var actionBtn = document.createElement('button');
         actionBtn.type = 'button';
         actionBtn.textContent = action.label || 'Run';
+        if (action.id) actionBtn.id = action.id;
         css(actionBtn, {
           background: THEME.navy, color: '#fff', border: '1px solid ' + THEME.navy, borderRadius: '8px',
           padding: '8px 18px', fontSize: '13px', fontWeight: '600', cursor: 'pointer', fontFamily: 'inherit',
@@ -3388,7 +7055,22 @@
         if (action.variant === 'outline') {
           css(actionBtn, { background: '#fff', color: THEME.navy });
         }
+        // An action that can be unavailable shows WHY as text, never a dead
+        // button (Change insurance order: PM-58, D-120).
+        var unavailable = typeof action.disabledReason === 'function' ? action.disabledReason() : null;
+        if (unavailable) {
+          actionBtn.disabled = true;
+          css(actionBtn, { opacity: '0.5', cursor: 'default', borderColor: THEME.borderInput, color: THEME.slate500 });
+          var reasonEl = el('div', 'header-action-reason', (action.label || '') + ': ' + unavailable);
+          if (action.id) {
+            reasonEl.id = action.id + '-reason';
+            actionBtn.setAttribute('aria-describedby', reasonEl.id);
+          }
+          css(reasonEl, { fontSize: '12px', color: THEME.slate500, fontStyle: 'italic', textAlign: 'right' });
+          actionReasons.push(reasonEl);
+        }
         actionBtn.addEventListener('click', function () {
+          if (actionBtn.disabled) return;
           // A custom onClick (e.g. the Claim Verification "Run Verification"
           // action, or the R-25 Demographics/Insurance real-run actions) drives
           // its own tab navigation / shared run; the default placeholder actions
@@ -3405,10 +7087,69 @@
             msgRow.style.display = 'flex';
           }
         });
+        if (action.isEligibilityCheck) {
+          rerunEligibility = function () {
+            if (actionBtn.disabled) return;
+            action.onClick(modalCtx, actionBtn, { skipConfirm: true });
+          };
+          // Craig 2026-12-05 (R5 Q5a): the date of service, defaulting to the
+          // next appointment (today or later), else today (Q5e).
+          // Handoff step 9 (Craig, 2026-12-06): the field resets to that
+          // default each time the modal opens, is 44px tall like the other
+          // new controls, and says it is a sample — FrontRunner doesn't take
+          // a date of service from the sidecar yet.
+          var dosBox = el('div', 'elig-dos-box');
+          css(dosBox, { display: 'inline-flex', flexDirection: 'column', alignItems: 'flex-start', gap: '2px' });
+          var dosWrap = el('label', 'elig-dos');
+          css(dosWrap, { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: THEME.slate500, fontWeight: '600' });
+          dosWrap.appendChild(document.createTextNode('Date of service'));
+          var dos = document.createElement('input');
+          dos.type = 'date';
+          dos.className = 'elig-dos-input';
+          dos.value = eligDefaultDateOfService();
+          ELIG_STORE.dateOfService = dos.value;
+          css(dos, { fontSize: '13px', padding: '6px 8px', border: '1px solid ' + THEME.border, borderRadius: '8px', fontFamily: 'inherit', minHeight: '44px', boxSizing: 'border-box' });
+          dos.addEventListener('change', function () { ELIG_STORE.dateOfService = dos.value || eligDefaultDateOfService(); });
+          dosWrap.appendChild(dos);
+          dosBox.appendChild(dosWrap);
+          // The sample note only in the sales demo: in live mode the date is
+          // sent to the platform's check (Craig 2026-12-07, gap 1).
+          if (ELIG_STORE.mode !== 'live') {
+            var dosNote = el('div', 'elig-dos-note', 'Sample only. Not connected to FrontRunner yet.');
+            dosNote.id = 'elig-dos-note';
+            css(dosNote, { fontSize: '12px', fontStyle: 'italic', color: THEME.slate500 });
+            dos.setAttribute('aria-describedby', 'elig-dos-note');
+            dosBox.appendChild(dosNote);
+          }
+          btnRow.appendChild(dosBox);
+          // The note makes this box taller than the buttons; keep every button
+          // in the row at its own height, level with the field.
+          css(btnRow, { alignItems: 'flex-start' });
+        }
+        // Demographic verification step 1: the action "Try again" re-runs.
+        if (action.isDemographicsCheck) {
+          rerunDemographics = function () {
+            if (actionBtn.disabled) return;
+            action.onClick(modalCtx, actionBtn);
+          };
+        }
         btnRow.appendChild(actionBtn);
+        if (action.isChangeOrder) {
+          actionBtn.className = 'change-order-btn';
+          changeOrderBtn = actionBtn;
+        }
       });
 
       actionBar.appendChild(btnRow);
+      actionReasons.forEach(function (r) { actionBar.appendChild(r); });
+      if (changeOrderBtn) {
+        changeOrderWhy = el('div', 'change-order-why header-action-reason', '');
+        changeOrderWhy.id = 'insurance-change-insurance-order-reason';
+        changeOrderBtn.setAttribute('aria-describedby', changeOrderWhy.id);
+        css(changeOrderWhy, { display: 'none', fontSize: '12px', color: THEME.slate500, fontStyle: 'italic', textAlign: 'right' });
+        actionBar.appendChild(changeOrderWhy);
+        refreshChangeOrderButton();
+      }
       actionBar.appendChild(msgRow);
     }
 
@@ -3440,15 +7181,31 @@
     // shares the same chrome and footer.
     var comparisonTabs = opts.comparisonTabs || [];
     var tabs = comparisonTabs.map(function (t) { return { key: t.key, label: t.label, payer: t.payer || null }; });
-    // (26B: the Appointments tab — removed in 26A, restored as a product
-    // decision — arrives as a caller-supplied custom-render tab
-    // (buildAppointmentsPostTabDef), sharing the 25D card flow's rule + row
-    // builder. Nothing tab-specific lives in this builder.)
+    // (No Appointments tab since 2026-11-14 (D-181, D-214): appointment
+    // changes go through Change insurance order. Nothing tab-specific lives in
+    // this builder.)
 
     var panels = {};
     var tabButtons = {};
+    var activeTabKey = null;
+    var tabFooterSlots = {};
+    // Shows the active tab's own footer (if it has one) instead of the shared
+    // breakdown / Cancel / Submit. Safe before the footer exists (renderers
+    // run first); the footer build appends the slots and calls it again.
+    function applyTabFooter() {
+      if (!footer) return;
+      var owned = !!tabFooterSlots[activeTabKey];
+      Object.keys(tabFooterSlots).forEach(function (k) {
+        tabFooterSlots[k].style.display = k === activeTabKey ? 'flex' : 'none';
+      });
+      [footerBreakdown, cancel, submit].forEach(function (n) {
+        if (n && n.parentNode === footer) n.style.display = owned ? 'none' : '';
+      });
+    }
 
     function activate(key) {
+      activeTabKey = key;
+      applyTabFooter();
       tabs.forEach(function (t) {
         var active = t.key === key;
         panels[t.key].style.display = active ? 'block' : 'none';
@@ -3516,11 +7273,324 @@
 
     // Context handed to custom tab renderers and header-action onClick callbacks
     // so they can navigate between tabs.
+    var actionMessageSeq = 0;
     var modalCtx = {
       panels: panels,
       tabButtons: tabButtons,
       activate: activate,
+      showActionMessage: function (text, follow) {
+        actionMessageSeq += 1;
+        if (setActionMessage) setActionMessage(text, follow);
+      },
+      // Counts message-line changes, so a late outcome (discovery's settles
+      // after the refresh) never overwrites a newer action's message.
+      actionMessageSeq: function () { return actionMessageSeq; },
+      eligibilityChecked: eligibilityChecked,
+      discoveryFinished: discoveryFinished,
+      refreshComparisonTab: refreshComparisonTab,
+      demographicsChecked: demographicsChecked,
+      // A tab that posts by itself (the M2 Demographic tab) owns the footer
+      // while it is the active tab: its node replaces the footer's
+      // breakdown / Cancel / Submit, which come back on the other tabs.
+      setTabFooter: function (key, node) {
+        tabFooterSlots[key] = node;
+        if (footer && node.parentNode !== footer) footer.appendChild(node);
+        applyTabFooter();
+      },
+      onTeardown: function (fn) { tabTeardowns.push(fn); },
     };
+
+    // ---- Demographic verification outcome (handoff 2026-12-06, step 1) ------
+    // Spec 4.1, in the same message line as the running copy:
+    //   · verified → "Demographics verified — N fields checked, N differences."
+    //     or "…, no differences." (View result arrives with step 2's panel)
+    //   · not set up → "…data-source access isn't set up for this client.
+    //     Contact support (reference …)." — no button
+    //   · couldn't be completed → "…the check couldn't be completed.
+    //     Reference …" + Try again, which re-runs through the Demographic
+    //     Verification button's own path
+    //   · a definitive refusal → the platform's own sentence, no button
+    // No run kept (nothing recorded) leaves the line as it is.
+    function demographicsChecked() {
+      if (postRunActive) return;
+      var ranCheck = DEMO_CHECK_STORE.lastRun;
+      var msg = demographicsOutcomeMessage(ranCheck);
+      if (!msg) return;
+      // Step 2: "View result" follows a verified outcome and opens the
+      // Demographic verification result panel for the check just run.
+      var viewResult = msg.kind === 'verified' ? {
+        label: 'View result',
+        className: 'demo-check-view-result',
+        variant: 'outlined',
+        minHeight: '44px',
+        onClick: function (e) { openDemographicsResult(ranCheck, e && e.currentTarget); },
+      } : null;
+      var tryAgain = msg.kind === 'retry' && rerunDemographics ? {
+        label: 'Try again',
+        className: 'demo-check-try-again',
+        variant: 'filled',
+        minHeight: '44px',
+        onClick: function () {
+          rerunDemographics();
+          if (focusActionMessage) focusActionMessage();
+        },
+      } : null;
+      // Gap 2 (copy V2): a recalled answer offers Run fresh check, which
+      // re-runs the same check with forceRecheck.
+      var runFresh = msg.recalled && rerunDemographics ? {
+        label: 'Run fresh check',
+        className: 'demo-check-run-fresh',
+        variant: 'filled',
+        minHeight: '44px',
+        onClick: function () {
+          DEMO_CHECK_FORCE_NEXT = true;
+          rerunDemographics();
+          if (focusActionMessage) focusActionMessage();
+        },
+      } : null;
+      var follows = [tryAgain, runFresh, viewResult].filter(Boolean);
+      modalCtx.showActionMessage(msg.text, follows.length ? follows : undefined);
+    }
+
+    // ---- Item 6 / D-221 (story PM-56): the eligibility check's outcome ------
+    // Shown in the header's message line, where staff are already looking
+    // after clicking Check Eligibility (Craig, 2026-12-04):
+    //   · passed, FrontRunner differs from athena → "Eligibility verified —
+    //     N differences with athena." + [Review and post], which opens the
+    //     affected tab with the differences pre-selected (FrontRunner side,
+    //     "Show only differences" on); posting stays the normal per-tab Post,
+    //     so D-213's confirmation still applies. athena is never changed
+    //     automatically.
+    //   · passed, nothing to post → "Eligibility verified — matches athena."
+    //   · failed → "Eligibility not verified — <reason>." (no button).
+    function postableDifferences(key) {
+      var panel = panels[key];
+      if (!panel) return [];
+      return Array.prototype.slice.call(
+        panel.querySelectorAll('.comparison-field-row[data-mismatch="1"][data-frhc-empty="0"]'));
+    }
+    // Shared by Check Eligibility and Run Discovery (Insurance Discovery
+    // handoff step 3, Craig 2026-12-06 item 3): FrontRunner-vs-athena
+    // differences that could be posted, on the Primary and Secondary tabs
+    // (policies being added are left out), and the first tab that has any.
+    // `only` narrows it to the given tabs: Check Eligibility passes
+    // ['primary'] (spec issue 7, Craig 2026-12-07: count the checked policy
+    // only, like V2's per-policy count in CoverageComparison.tsx); Run
+    // Discovery still counts both.
+    function athenaDifferences(only) {
+      var keys = (only || ['primary', 'secondary']).filter(function (k) { return panels[k] && !addedPolicies[k]; });
+      var n = 0;
+      var target = null;
+      keys.forEach(function (k) {
+        var c = postableDifferences(k).length;
+        n += c;
+        if (c && !target) target = k;
+      });
+      return { count: n, target: target };
+    }
+    // Review and post (D-221): opens the tab with the differences
+    // pre-selected (FrontRunner side, "Show only differences" on). Posting
+    // stays the tab's own Post; athena is never changed automatically.
+    function reviewAndPostButton(target, className) {
+      return {
+        label: 'Review and post',
+        className: className,
+        onClick: function () {
+          activate(target);
+          var panel = panels[target];
+          postableDifferences(target).forEach(function (row) {
+            var fr = row.querySelector('input[type="radio"][value="frhc"]');
+            if (fr && !fr.checked) {
+              fr.checked = true;
+              fr.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+          });
+          var toggle = panel.querySelector('.cmp-diff-toggle');
+          if (toggle && !toggle.checked) toggle.click();
+          refreshSubmitState();
+          var postBtn = panel.querySelector('.tab-post-btn');
+          if (postBtn && typeof postBtn.focus === 'function') postBtn.focus();
+        },
+      };
+    }
+
+    // Insurance Discovery step 3 (U2, Craig 2026-12-06): rebuild one
+    // comparison tab from fresh defs after a run changed FrontRunner's
+    // values, the same build the modal does at open (Remove bar, rows, the
+    // policy note, the tab's Post). Skipped for a tab being added, a tab
+    // that is gone, a custom tab, or while a post is running.
+    function refreshComparisonTab(key, defs) {
+      var panel = panels[key];
+      if (!panel || addedPolicies[key] || postRunActive) return false;
+      var t = null;
+      comparisonTabs.forEach(function (ct) { if (ct.key === key) t = ct; });
+      if (!t || typeof t.render === 'function') return false;
+      t.defs = defs;
+      while (panel.firstChild) panel.removeChild(panel.firstChild);
+      if (opts.removableInsurance && (key === 'primary' || key === 'secondary')) {
+        panel.appendChild(buildInsuranceRemoveBar(key));
+      }
+      comparisonRows(key, defs, panel);
+      if (typeof t.afterRows === 'function') t.afterRows(panel);
+      attachTabPostButton(key, panel);
+      refreshSubmitState();
+      return true;
+    }
+
+    // Insurance Discovery step 3 (spec 4.1; Craig 2026-12-06 items 2, 4, 6,
+    // 9–12, A): the run's outcome in the message line, replacing "Discovery
+    // in progress…". Called once FrontRunner's refreshed values are on the
+    // tabs, so "matches athena" is never counted from stale values.
+    function discoveryFinished(last) {
+      if (postRunActive || !last) return;
+      var msg = discoveryOutcomeMessage(last);
+      // Step 4: View result (outlined, last) opens the Insurance discovery
+      // result panel \u2014 only for a run that returned a search result (found,
+      // none, inconclusive); a run with no coverage answer has none
+      // (decision 4). The message line's 30px, like Review and post (Craig
+      // 2026-12-06, step 4 item 1; 44px stays a sidecar-wide decision).
+      var viewResult = (last.kind === 'found' || last.kind === 'none' || last.kind === 'inconclusive') ? {
+        label: 'View result',
+        className: 'disc-view-result',
+        variant: 'outlined',
+        onClick: function (e) { openDiscoveryResult(last, e && e.currentTarget); },
+      } : null;
+      if (last.kind !== 'found') {
+        modalCtx.showActionMessage(msg, viewResult ? [viewResult] : undefined);
+        return;
+      }
+      var diffs = athenaDifferences();
+      var tail = diffs.count
+        ? diffs.count + (diffs.count === 1 ? ' difference' : ' differences') + ' with NextGen.'
+        : 'matches NextGen.';
+      modalCtx.showActionMessage(msg + ' \u2014 ' + tail,
+        diffs.count ? [reviewAndPostButton(diffs.target, 'disc-diff-review'), viewResult] : [viewResult]);
+    }
+
+    // Craig 2026-12-07 (eligibility gap 1, copy V2): a LIVE run's line.
+    //   · not connected / not matched — nothing was sent (V2's sentences for
+    //     the two unmatched cases, as the demographics lane)
+    //   · failed — the catalogue's "<title>: <message>", the reference, Try
+    //     again exactly when canRetry
+    //   · not verified — V2's "Not verified (<status>). Coverage: <…>"
+    //   · verified — V2's "Coverage: <status>", plus the athena differences
+    //     (Review and post) as the prototype's line already had
+    //   · recalled — V2's recall note and Run fresh check (forceRecheck)
+    function liveEligibilityLine(run, forDate, viewResponse) {
+      var lead = 'Eligibility not verified \u2014 ';
+      if (run.result === 'not_connected') {
+        modalCtx.showActionMessage(lead + 'real-time eligibility isn\u2019t connected in this environment.');
+        return;
+      }
+      if (run.result === 'not_matched') {
+        modalCtx.showActionMessage(lead + (run.reason === 'no_mrn'
+          ? 'NextGen has no medical record number on file for this patient, so real-time verification can\'t be run.'
+          : 'No FRHC patient matched this medical record number for this client.'));
+        return;
+      }
+      var buttons = [];
+      if (run.result === 'failed') {
+        var copy = eligFailureCopy(run.failureCode);
+        var refText = run.supportReference ? ' Reference ' + run.supportReference + '.' : '';
+        if (copy.canRetry && rerunEligibility) {
+          buttons.push({
+            label: 'Try again', className: 'elig-try-again', variant: 'filled',
+            onClick: function () { rerunEligibility(); if (focusActionMessage) focusActionMessage(); },
+          });
+        }
+        if (viewResponse) buttons.push(viewResponse);
+        modalCtx.showActionMessage(copy.title + ': ' + copy.message + refText + forDate, buttons.length ? buttons : undefined);
+        return;
+      }
+      var text;
+      if (run.result === 'not_verified') {
+        text = run.line + '.';
+      } else {
+        var diffs = athenaDifferences(['primary']);
+        var n = diffs.count;
+        text = 'Eligibility verified \u2014 ' + run.line + '. ' +
+          (n ? n + (n === 1 ? ' difference' : ' differences') + ' with NextGen.' : 'Matches NextGen.');
+        if (n) buttons.push(reviewAndPostButton(diffs.target, 'elig-diff-review'));
+      }
+      text += forDate;
+      if (run.recalled) {
+        text += ' ' + recalledCheckNote(run.checkedAt, 'eligibility') + '.';
+        if (rerunEligibility) {
+          buttons.unshift({
+            label: 'Run fresh check', className: 'elig-run-fresh', variant: 'filled',
+            onClick: function () {
+              ELIG_FORCE_NEXT = true;
+              rerunEligibility();
+              if (focusActionMessage) focusActionMessage();
+            },
+          });
+        }
+      }
+      if (viewResponse) buttons.push(viewResponse);
+      modalCtx.showActionMessage(text, buttons.length ? buttons : undefined);
+    }
+
+    function eligibilityChecked() {
+      if (postRunActive) return;
+      // Eligibility handoff 2026-12-05 (step 3): "View response" (outlined)
+      // follows every outcome, after Review and post when that shows — it
+      // opens the Stored eligibility response panel for the check just run.
+      // Absent when the run kept no stored check (no eligibility data served).
+      var ranCheck = ELIG_STORE.lastRun;
+      // Handoff step 9: when the check was for a date other than today, the
+      // outcome line says so. Today's wording is otherwise unchanged.
+      var checkedFor = (ranCheck && ranCheck.dateOfService) || ELIG_STORE.dateOfService || null;
+      var forDate = checkedFor && checkedFor !== rtvToday() ? ' For date of service ' + fmtRunDate(checkedFor) + '.' : '';
+      var viewResponse = ranCheck && ranCheck.response !== null ? {
+        label: 'View response',
+        className: 'elig-view-response',
+        variant: 'outlined',
+        onClick: function (e) { openStoredEligibilityResponse(ranCheck, e && e.currentTarget); },
+      } : null;
+      if (ranCheck && ranCheck.live) { liveEligibilityLine(ranCheck, forDate, viewResponse); return; }
+      if (checkResult('eligibility') !== 'pass') {
+        var why = (CHECKS.eligibility && CHECKS.eligibility.detail) || 'the check did not pass';
+        // Craig 2026-12-05 (R5 Q3): match the platform. The line is the
+        // failure catalogue's "<title>: <message>" for the check's failure
+        // code (as V2's failure-copy.ts renders it), plus the support
+        // reference when the check has one. A check with no failure code
+        // keeps the D-221 lead-in.
+        var copy = ranCheck && ranCheck.failureCode ? eligFailureCopy(ranCheck.failureCode) : null;
+        var refText = ranCheck && ranCheck.supportReference ? ' Reference ' + ranCheck.supportReference + '.' : '';
+        var failText = copy
+          ? copy.title + ': ' + copy.message + refText
+          : 'Eligibility not verified \u2014 ' + why + '.' + refText;
+        // "Try again" (filled, before View response) exactly when the
+        // platform's canRetry says so — never for a payer answer or a record
+        // problem such as an incomplete coverage record. It re-runs the same
+        // check through the Check Eligibility button's own path, without the
+        // 30-day confirm (nothing was billed; R5 Q2).
+        var canRetry = copy ? copy.canRetry : !!(ranCheck && ranCheck.retryable);
+        var tryAgain = ranCheck && canRetry && rerunEligibility ? {
+          label: 'Try again',
+          className: 'elig-try-again',
+          variant: 'filled',
+          onClick: function () {
+            rerunEligibility();
+            if (focusActionMessage) focusActionMessage();
+          },
+        } : null;
+        var failButtons = [tryAgain, viewResponse].filter(Boolean);
+        modalCtx.showActionMessage(failText + forDate, failButtons.length ? failButtons : undefined);
+        return;
+      }
+      var diffs = athenaDifferences(['primary']);
+      var n = diffs.count;
+      if (!n) {
+        modalCtx.showActionMessage('Eligibility verified \u2014 matches NextGen.' + forDate, viewResponse ? [viewResponse] : undefined);
+        return;
+      }
+      var reviewAndPost = reviewAndPostButton(diffs.target, 'elig-diff-review');
+      modalCtx.showActionMessage(
+        'Eligibility verified \u2014 ' + n + (n === 1 ? ' difference' : ' differences') + ' with NextGen.' + forDate,
+        viewResponse ? [reviewAndPost, viewResponse] : reviewAndPost
+      );
+    }
 
     comparisonTabs.forEach(function (t) {
       if (typeof t.render === 'function') {
@@ -3529,51 +7599,41 @@
         t.render(panels[t.key], modalCtx);
       } else {
         comparisonRows(t.key, t.defs, panels[t.key]);
+        // Item 5: read-only content under the rows (the policy note) —
+        // before the tab's Post button, which attaches next.
+        if (typeof t.afterRows === 'function') t.afterRows(panels[t.key]);
       }
       // Per-tab posting (Craig, 2026-08-19): each tab carries its own scoped
       // Post button — no-op unless opts.perTabPosting (the Insurance modal).
       attachTabPostButton(t.key, panels[t.key]);
     });
 
-    // The Appointments tab's content depends on plannedRepoint, which A-C2's
-    // Demote sets AFTER the modal is built — so it needs a re-render hook. Only
-    // that one tab is rebuilt; re-running every renderer would discard unrelated
-    // in-modal state (selected radios, custom inputs, collapse state).
-    function refreshAppointmentsPostTab() {
-      var def = null;
-      comparisonTabs.forEach(function (t) {
-        if (t.key === 'appointments' && typeof t.render === 'function') def = t;
-      });
-      var panel = panels.appointments;
-      if (!def || !panel) return;
-      while (panel.firstChild) panel.removeChild(panel.firstChild);
-      def.render(panel, modalCtx);
-      // The re-render destroyed any per-tab Re-point button — re-attach (the
-      // attach helper skips it while no re-point is planned).
-      attachTabPostButton('appointments', panel);
-      refreshSubmitState();
-    }
-
-    // One-time success banner (pinned to the top of the body) confirming an
-    // insurance removal request was sent.
+    // One-time success banner (pinned to the top of the body) confirming a
+    // policy was inactivated. 2026-11-14 (C-06): Remove INACTIVATES the policy
+    // by insurance ID — it never touches appointments, so the banner points
+    // staff at Change insurance order, and no "Update appointments to match?"
+    // offer follows (D-220 limits that to updates and new policies).
     var removedBanner = null;
-    function showInsuranceRemovedBanner() {
-      if (removedBanner) return;
-      removedBanner = el('div', null, 'Insurance removed. A request has been sent to update the appointment and patient record.');
-      removedBanner.setAttribute('role', 'status');
-      css(removedBanner, {
-        padding: '10px 14px', marginBottom: '14px', borderRadius: '8px',
-        border: '1px solid #10b981', background: '#ecfdf5', color: '#065f46',
-        fontSize: '13px', fontWeight: '600',
-      });
-      body.insertBefore(removedBanner, body.firstChild);
+    function showInsuranceRemovedBanner(text) {
+      if (!removedBanner) {
+        removedBanner = el('div', 'ins-removed-banner', text);
+        removedBanner.setAttribute('role', 'status');
+        css(removedBanner, {
+          padding: '10px 14px', marginBottom: '14px', borderRadius: '8px',
+          border: '1px solid #10b981', background: '#ecfdf5', color: '#065f46',
+          fontSize: '13px', fontWeight: '600',
+        });
+        body.insertBefore(removedBanner, body.firstChild);
+      } else {
+        removedBanner.textContent = text;
+      }
     }
 
     // Structural tab teardown — DOM + tab bookkeeping ONLY, no user-facing
-    // messaging. Shared by the per-tab Remove control (which adds the removal
+    // messaging. Shared by the per-tab Inactivate control (which adds the
     // banner) and by A-C2's Replace disposition, which tears the incumbent tab
-    // down and immediately builds the replacement in its place — where a
-    // "Insurance removed" banner would be a lie.
+    // down and immediately builds the replacement in its place — where an
+    // "inactivated" banner would be a lie.
     function dropInsuranceTab(key) {
       if (tabButtons[key] && tabButtons[key].parentNode) tabButtons[key].parentNode.removeChild(tabButtons[key]);
       if (panels[key]) {
@@ -3587,77 +7647,74 @@
     }
 
     // Removes an insurance tab (button + panel) from the modal and activates the
-    // first remaining tab. Used by the per-tab Remove control.
-    function removeInsuranceTab(key) {
+    // first remaining tab. Used by the per-tab Inactivate / Discard control.
+    function removeInsuranceTab(key, isDraft) {
       dropInsuranceTab(key);
       if (tabOrder.length) activate(tabOrder[0]);
-      showInsuranceRemovedBanner();
+      if (isDraft) {
+        delete addedPolicies[key];
+        showInsuranceRemovedBanner('New policy discarded. Nothing was sent to NextGen.');
+      } else {
+        // The rank is empty in athena from here on (mock reflection) — the
+        // Change insurance order availability and any later offer read this.
+        var inactivated = athenaPolicyAt(key);
+        if (inactivated) insPolicyCancelled(inactivated.insuranceId);
+        INS_POLICY_OVERRIDES[key] = null;
+        showInsuranceRemovedBanner('Policy inactivated in NextGen. Use Change insurance order for any appointments that still use it.');
+      }
       // Removing a tab removes its rows (and their deltas) — recompute (26C).
       refreshSubmitState();
+      refreshChangeOrderButton();
     }
 
-    // Builds the top-right "Remove" control for an insurance tab: a red outlined
-    // button that reveals an inline confirmation prompt (Confirm Remove / Cancel).
-    function buildInsuranceRemoveBar(key) {
+    // Builds the top-right control for an insurance tab: a danger-outlined
+    // button that reveals an inline confirmation. On a policy on file it
+    // INACTIVATES the policy in athena (C-06, 2026-11-14); on a policy added in
+    // this modal and not yet posted there is nothing in athena to inactivate,
+    // so it discards the draft instead.
+    function buildInsuranceRemoveBar(key, isDraft) {
+      // Item 9 (Craig, 2026-12-04): Remove INACTIVATES the policy (C-06), in
+      // the ruled words. The opener is a quiet text-style button — the rarest
+      // and most destructive action should not compete with Post — and the
+      // confirmation uses the same neutral, amber-edged box as Replace policy
+      // (confirmBox), with only the final button in the danger tone. A policy
+      // added here and not yet posted has nothing in athena to inactivate,
+      // so it is DISCARDED instead.
       var bar = document.createElement('div');
       bar.className = 'ins-remove-bar';
       css(bar, { marginBottom: '14px' });
-
       var topRow = document.createElement('div');
       css(topRow, { display: 'flex', justifyContent: 'flex-end' });
-      var removeBtn = el('button', null, 'Remove');
+      var removeBtn = el('button', 'ins-remove-open', isDraft ? 'Discard new policy…' : 'Inactivate policy…');
       removeBtn.type = 'button';
-      removeBtn.setAttribute('aria-label', 'Remove this insurance');
+      removeBtn.setAttribute('aria-label', isDraft ? 'Discard this new policy' : 'Inactivate this policy');
       css(removeBtn, {
-        background: '#fff', color: '#dc2626', border: '1px solid #dc2626',
-        borderRadius: '8px', padding: '6px 14px', fontSize: '13px', fontWeight: '600',
-        cursor: 'pointer', fontFamily: 'inherit',
+        background: 'transparent', border: 'none', color: THEME.slate500, fontSize: '12px', fontWeight: '600',
+        cursor: 'pointer', fontFamily: 'inherit', padding: '4px 2px', textDecoration: 'underline',
       });
       topRow.appendChild(removeBtn);
-
-      var confirmBox = document.createElement('div');
-      css(confirmBox, {
-        display: 'none', marginTop: '10px', padding: '12px 14px', borderRadius: '8px',
-        border: '1px solid #fecaca', background: '#fef2f2',
-      });
-      var confirmMsg = el('div', null, 'Are you sure you want to remove this insurance? This will trigger a removal from the appointment and patient record.');
-      css(confirmMsg, { fontSize: '13px', color: '#7f1d1d', marginBottom: '10px' });
-      var confirmBtns = document.createElement('div');
-      css(confirmBtns, { display: 'flex', justifyContent: 'flex-end', gap: '10px' });
-      var cancelBtn = el('button', null, 'Cancel');
-      cancelBtn.type = 'button';
-      css(cancelBtn, {
-        background: '#fff', color: THEME.navy, border: '1px solid ' + THEME.navy,
-        borderRadius: '8px', padding: '6px 14px', fontSize: '13px', fontWeight: '600',
-        cursor: 'pointer', fontFamily: 'inherit',
-      });
-      var confirmBtn = el('button', null, 'Confirm Remove');
-      confirmBtn.type = 'button';
-      css(confirmBtn, {
-        background: '#dc2626', color: '#fff', border: '1px solid #dc2626',
-        borderRadius: '8px', padding: '6px 14px', fontSize: '13px', fontWeight: '600',
-        cursor: 'pointer', fontFamily: 'inherit',
-      });
-      confirmBtns.appendChild(cancelBtn);
-      confirmBtns.appendChild(confirmBtn);
-      confirmBox.appendChild(confirmMsg);
-      confirmBox.appendChild(confirmBtns);
-
-      removeBtn.addEventListener('click', function () {
-        confirmBox.style.display = 'block';
-        topRow.style.display = 'none';
-      });
-      cancelBtn.addEventListener('click', function () {
-        confirmBox.style.display = 'none';
-        topRow.style.display = 'flex';
-      });
-      confirmBtn.addEventListener('click', function () {
-        // TODO: wire to backend API call to remove insurance from appointment and/or patient record
-        removeInsuranceTab(key);
-      });
-
       bar.appendChild(topRow);
-      bar.appendChild(confirmBox);
+      removeBtn.addEventListener('click', function () {
+        topRow.style.display = 'none';
+        var c = confirmBox(
+          isDraft
+            ? 'Discard this new policy? Nothing has been sent to NextGen.'
+            : 'Inactivate this policy in NextGen? Appointments using it will need a new insurance order. Referrals and authorizations tied to it stay on the inactive record.',
+          isDraft ? 'Discard new policy' : 'Inactivate policy',
+          'ins-remove',
+          function () {
+            // TODO(C-06): wire the live call — Orion owes an inactivate by
+            // insurance ID (the write has no standalone remove today, so
+            // there is nothing to call). Simulated until then.
+            removeInsuranceTab(key, isDraft);
+          },
+          function () { topRow.style.display = 'flex'; }
+        );
+        c.box.className = 'ins-remove-confirm';
+        c.box.style.marginTop = '0';
+        bar.appendChild(c.box);
+        c.go.focus();
+      });
       return bar;
     }
 
@@ -3755,7 +7812,7 @@
       { label: 'Termination date', placeholder: 'MM/DD/YYYY' },
     ];
 
-    function rankLabel(rank) { return rank === 'primary' ? 'Primary' : 'Secondary'; }
+    function rankLabel(rank) { return rank === 'primary' ? 'Primary' : rank === 'tertiary' ? 'Tertiary' : 'Secondary'; }
 
     // Live rank occupancy, read from the DOM exactly as resolvedRank does — so a
     // tab the user just removed reads as free. The payer lives on the PANEL
@@ -3833,8 +7890,12 @@
       tb.addEventListener('keydown', function (e) { onTablistKeydown(e, key); });
       tabButtons[key] = tb;
 
-      // Anchor = the first custom-render tab still on screen (Appointments).
+      // Anchor: an added PRIMARY always sits before the Secondary tab, so the
+      // bar reads Primary · Secondary even when the modal has no custom-render
+      // tab after them (the Insurance modal has none since 2026-12-04);
+      // otherwise the first custom-render tab still on screen.
       var anchorKey = null;
+      if (key === 'primary' && tabButtons.secondary) anchorKey = 'secondary';
       comparisonTabs.forEach(function (t) {
         if (anchorKey === null && typeof t.render === 'function' && tabButtons[t.key]) anchorKey = t.key;
       });
@@ -3889,7 +7950,7 @@
       attachTabPostButton(key, panel);
       // An added policy is as removable as the ones built at open.
       if (opts.removableInsurance) {
-        panel.insertBefore(buildInsuranceRemoveBar(key), panel.firstChild);
+        panel.insertBefore(buildInsuranceRemoveBar(key, true), panel.firstChild);
       }
       activate(key);
       refreshSubmitState();
@@ -3923,6 +7984,8 @@
       var values = {};
       var rank = null;
       var disposition = null; // 'replace' once the chosen rank is occupied
+      // D-210 (item 3): required, NO default — staff decide per create.
+      var applyToFuture = null; // 'yes' | 'no'
 
       var card = document.createElement('div');
       card.className = 'ins-add-form';
@@ -3932,7 +7995,8 @@
       });
 
       var heading = el('div', null, 'Add New Insurance');
-      css(heading, { fontSize: '13px', fontWeight: '700', color: THEME.navy, marginBottom: '10px' });
+      // Style spec §2.1 (item 13): section title in Manrope 600, 14px.
+      css(heading, { fontFamily: THEME.headingFont, fontSize: '14px', fontWeight: '600', color: THEME.navy, marginBottom: '10px' });
       card.appendChild(heading);
 
       // ---- Rank choice (the Q3 ruling: always explicit, never inferred) ----
@@ -3963,11 +8027,44 @@
       });
       card.appendChild(rankRow);
 
+      // ---- Item 3 / D-210: "Apply to all future appointments?" ------------
+      // A decision about the policy's PLACE (like "Add as"), so it sits right
+      // under it in the same style — answered before the details are typed.
+      // Required, no default; the helper text is the handoff's, verbatim.
+      var applyRow = document.createElement('div');
+      applyRow.className = 'ins-add-apply-row';
+      css(applyRow, { display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap', marginBottom: '4px' });
+      var applyLab = el('span', null, 'Apply to all future appointments?');
+      css(applyLab, { fontSize: '12px', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '0.5px', color: THEME.slate500 });
+      applyRow.appendChild(applyLab);
+      [['yes', 'Yes'], ['no', 'No']].forEach(function (pair) {
+        var w = document.createElement('label');
+        css(w, { display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '12px', color: THEME.slate900 });
+        var r = document.createElement('input');
+        r.type = 'radio';
+        r.name = 'ins-add-apply';
+        r.value = pair[0];
+        r.className = 'ins-add-apply';
+        css(r, { accentColor: THEME.navy, flex: 'none' });
+        r.addEventListener('change', function () {
+          if (r.checked) { applyToFuture = pair[0]; refreshAddState(); }
+        });
+        w.appendChild(r);
+        w.appendChild(el('span', null, pair[1]));
+        applyRow.appendChild(w);
+      });
+      card.appendChild(applyRow);
+      var applyHelp = el('div', 'ins-add-apply-help',
+        'Yes: NextGen moves every future appointment to this policy as primary or secondary. No: no appointments change. ' +
+        'Either way you can re-point specific appointments with Change insurance order.');
+      css(applyHelp, { fontSize: '12px', color: THEME.slate500, lineHeight: '1.45', marginBottom: '10px' });
+      card.appendChild(applyHelp);
+
       // ---- Occupancy notice + disposition choice ----
       var notice = document.createElement('div');
       notice.className = 'ins-add-notice';
       css(notice, {
-        display: 'none', marginBottom: '10px', padding: '10px 12px', borderRadius: '6px',
+        display: 'none', marginBottom: '10px', padding: '10px 12px', borderRadius: '8px',
         border: '1px solid rgba(180, 83, 9, 0.35)', background: THEME.amberBg,
       });
       var noticeMsg = el('div', 'ins-add-notice-msg', '');
@@ -3991,6 +8088,7 @@
         radio.value = value;
         radio.className = 'ins-add-disposition';
         radio.disabled = !!disabledReason;
+        radio.checked = disposition === value;
         css(radio, { accentColor: THEME.navy, marginTop: '2px', flex: 'none' });
         radio.addEventListener('change', function () {
           if (radio.checked) { disposition = value; refreshAddState(); }
@@ -4023,12 +8121,16 @@
         ));
         var other = rank === 'primary' ? 'secondary' : 'primary';
         var otherOccupant = occupyingPayer(other);
-        // The ONLY remaining disabled case is athena's own cap (ADR-ATH-021/018
-        // cap-at-2; the API contract's `400 insurance_cap_exceeded`) — the D2 hold
-        // is lifted, see the ruling block above.
+        // The ONLY disabled case: the other rank is taken, and an APPOINTMENT
+        // holds only a primary and a secondary (item 12 — athena itself holds
+        // more than two policies; the old "athena accepts at most two
+        // policies" was wrong). Tightened wording, Craig 2026-12-04.
         var demoteReason = otherOccupant
-          ? 'not available, ' + otherOccupant + ' already holds the ' + other + ' rank and NextGen allows one policy per rank'
+          ? 'not available: ' + otherOccupant + ' already holds ' + other + ', and an appointment holds only a primary and a secondary'
           : null;
+        // D-214: Demote no longer re-points anything from here — after the
+        // new policy is created, Change insurance order opens with the new
+        // order filled in, and staff pick the appointments there.
         dispWrap.appendChild(dispositionChoice(
           'demote',
           'Move ' + occupant + ' to ' + other + ' on future appointments',
@@ -4040,10 +8142,33 @@
       var fieldsWrap = document.createElement('div');
       css(fieldsWrap, { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px 12px', marginBottom: '10px' });
       card.appendChild(fieldsWrap);
+      function relationshipIsSelf() { return (values['Relationship'] || 'Self') === 'Self'; }
+      // Item 7 (Craig, 2026-12-04): under Relationship = Self the nine
+      // policyholder inputs collapse to ONE line that NAMES the patient and
+      // the details that will be sent, so staff can check them without
+      // retyping. Any other relationship shows the inputs.
+      function isHolderField(f) { return /^Policyholder /.test(f.label); }
+      function patientHolderText() {
+        var pa = p.address || {};
+        var who = [p.name && p.name.full, p.dateOfBirth ? fmtRunDate(p.dateOfBirth) : null, p.sex].filter(Boolean).join(' \u00B7 ');
+        return 'Policyholder: the patient \u2014 ' + who + (composeAddressLine(pa) ? '\n' + composeAddressLine(pa) : '');
+      }
+      var holderSummary = el('div', 'ins-add-holder-summary', '');
+      css(holderSummary, { gridColumn: '1 / -1', fontSize: '12px', color: THEME.slate900, padding: '2px 0 4px', whiteSpace: 'pre-line', lineHeight: '1.5' });
+      var holderWraps = [];
+      function syncHolderVisibility() {
+        var self = relationshipIsSelf();
+        holderSummary.textContent = patientHolderText();
+        holderWraps.forEach(function (w) { w.style.display = self ? 'none' : 'flex'; });
+        holderSummary.style.display = self ? 'block' : 'none';
+        card.setAttribute('data-policyholder-collapsed', self ? '1' : '0');
+      }
 
       function renderFields() {
         while (fieldsWrap.firstChild) fieldsWrap.removeChild(fieldsWrap.firstChild);
+        holderWraps = [];
         ADD_INS_FIELDS.forEach(function (f) {
+          if (isHolderField(f) && !holderWraps.length) fieldsWrap.appendChild(holderSummary);
           var wrap = document.createElement('label');
           css(wrap, { display: 'flex', flexDirection: 'column', gap: '3px', minWidth: '0' });
           var lab = el('span', null, f.label + (f.required ? ' *' : ''));
@@ -4072,27 +8197,41 @@
           input.setAttribute('aria-label', 'New insurance ' + f.label);
           css(input, {
             width: '100%', minWidth: '0', padding: '5px 6px', border: '1px solid ' + THEME.borderInput,
-            borderRadius: '6px', fontSize: '12px', fontFamily: 'inherit', color: THEME.slate900,
+            borderRadius: '8px', fontSize: '12px', fontFamily: 'inherit', color: THEME.slate900,
             background: '#fff', boxSizing: 'border-box',
           });
-          function capture() { values[f.label] = input.value; refreshAddState(); }
+          function capture() {
+            values[f.label] = input.value;
+            if (f.label === 'Relationship') syncHolderVisibility();
+            refreshAddState();
+          }
           input.addEventListener('input', capture);
           input.addEventListener('change', capture);
           wrap.appendChild(input);
+          if (isHolderField(f)) holderWraps.push(wrap);
           fieldsWrap.appendChild(wrap);
         });
+        syncHolderVisibility();
       }
 
       // ---- Validation + footer ----
+      // Footer (2026-12-04): the "why Add is blocked" reason gets its OWN
+      // line above the buttons, so Cancel and Add policy always stay side by
+      // side — at the 600px panel width a long reason used to push them onto
+      // separate lines.
       var addFoot = document.createElement('div');
-      css(addFoot, { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '12px', flexWrap: 'wrap' });
+      css(addFoot, { display: 'flex', flexDirection: 'column', alignItems: 'stretch', gap: '8px' });
       var addWhy = el('div', 'ins-add-blocked', '');
-      css(addWhy, { fontSize: '12px', color: THEME.slate500, marginRight: 'auto', minWidth: '0' });
+      css(addWhy, { fontSize: '12px', color: THEME.slate500, minWidth: '0', textAlign: 'right' });
+      var addBtns = document.createElement('div');
+      addBtns.className = 'ins-add-buttons';
+      css(addBtns, { display: 'flex', justifyContent: 'flex-end', gap: '12px' });
       var addCancel = el('button', null, 'Cancel');
       addCancel.type = 'button';
+      // Style spec §2.4 (item 13): secondary action = white, navy outline.
       css(addCancel, {
-        background: 'transparent', border: 'none', color: THEME.teal, fontSize: '13px',
-        fontWeight: '600', cursor: 'pointer', fontFamily: 'inherit', padding: '6px 4px',
+        background: '#fff', color: THEME.navy, border: '1px solid ' + THEME.navy, borderRadius: '8px',
+        padding: '8px 18px', fontSize: '13px', fontWeight: '600', cursor: 'pointer', fontFamily: 'inherit',
       });
       var addConfirm = el('button', null, 'Add policy');
       addConfirm.type = 'button';
@@ -4102,8 +8241,9 @@
         padding: '8px 18px', fontSize: '13px', fontWeight: '600', cursor: 'pointer', fontFamily: 'inherit',
       });
       addFoot.appendChild(addWhy);
-      addFoot.appendChild(addCancel);
-      addFoot.appendChild(addConfirm);
+      addBtns.appendChild(addCancel);
+      addBtns.appendChild(addConfirm);
+      addFoot.appendChild(addBtns);
       card.appendChild(addFoot);
 
       // A blocked Add always states its reason — never a dead button.
@@ -4116,6 +8256,8 @@
           return missing.join(' and ') + (missing.length === 1 ? ' is required.' : ' are required.');
         }
         if (occupyingPayer(rank) && !disposition) return 'Choose what happens to the policy already on file.';
+        if (insuranceDateIsPast(values['Termination date'])) return PAST_TERMINATION_REASON;
+        if (!applyToFuture) return 'Choose whether to apply this policy to all future appointments.';
         return null;
       }
 
@@ -4123,6 +8265,7 @@
         renderNotice();
         var why = blockedReason();
         addWhy.textContent = why || '';
+        addWhy.style.display = why ? 'block' : 'none';
         addConfirm.disabled = !!why;
         css(addConfirm, why ? { opacity: '0.55', cursor: 'default' } : { opacity: '1', cursor: 'pointer' });
       }
@@ -4139,62 +8282,69 @@
         var demoting = !!occupant && disposition === 'demote';
         var replacing = !!occupant && !demoting;
         var otherRank = rank === 'primary' ? 'secondary' : 'primary';
-        // DEMOTE plans an APPOINTMENT-LEVEL re-point (D2 ruling, 2026-08-13): the
-        // incumbent's policy record is NOT rewritten and the patient's coverage
-        // order is NOT touched — only the pointers on future appointments move.
-        // Recording it here is what turns the Appointments tab on; without a
-        // re-point that tab correctly offers nothing.
-        if (demoting) {
-          plannedRepoint = {
-            movedPayer: occupant,
-            from: rankLabel(rank).toLowerCase(),
-            to: rankLabel(otherRank).toLowerCase(),
+        // Relationship = Self: the policyholder IS the patient (item 7 — the
+        // inputs are collapsed, so the patient record's details are the ones
+        // sent). athena's create requires policyholder name and sex on every
+        // non-self-pay policy.
+        if (relationshipIsSelf()) {
+          var pa = p.address || {};
+          var fill = {
+            'Policyholder first name': p.name && p.name.first, 'Policyholder last name': p.name && p.name.last,
+            'Policyholder DOB': p.dateOfBirth, 'Policyholder sex': p.sex,
+            'Policyholder address 1': pa.line1, 'Policyholder address 2': pa.line2,
+            'Policyholder city': pa.city, 'Policyholder state': pa.state, 'Policyholder ZIP': pa.postalCode,
           };
+          Object.keys(fill).forEach(function (k) { values[k] = fill[k]; });
         }
         var defs = buildAddedInsuranceDefs(rank, values, replacing);
-        // PRODUCTION CALL SITE (create): POST /patients/{patientid}/insurances
-        // with `updateappointments: true` — a CREATE always sends it (Craig,
-        // 2026-07-29, resolving [Q4]), so athena auto-applies the new policy to
-        // every future appointment by sequence number and the create needs NO
-        // per-appointment call. ⚠ The other half of that 07-29 ruling — "an
-        // UPDATE of an existing policy instead issues explicit per-appointment
-        // PUT /appointments/{appointmentid}/insurances calls" — is SUPERSEDED
-        // (Craig, 2026-08-13): a field edit propagates through the appointment's
-        // pointer, so it issues none. See the ruling block above
-        // buildAppointmentsPostTabDef.
+        // PRODUCTION CALL SITE (create, C-07): POST /patients/{patientid}/
+        // insurances with `updateappointments` = staff's choice (D-210,
+        // 2026-11-14 — amends the 2026-07-29 "a CREATE always sends true"
+        // ruling): yes → athena moves every future appointment to the new
+        // policy as primary or secondary by its sequence number; no → no
+        // appointment changes. Anything finer is Change insurance order
+        // (C-09). A field edit to an existing policy still propagates through
+        // the appointment's pointer and issues no appointment call.
         // On Replace the incumbent is cancelled FIRST, matching the as-built
-        // ordering (Updates → Deletes¹ → Creates → Deletes² → Reactivates),
-        // where the delete of a policy being replaced precedes the create.
-        // On Demote nothing about the incumbent's RECORD changes — it keeps its
-        // insurance id and its fields; only the appointment pointers move, which
-        // is why its tab is left exactly as it is.
-        // Simulated here: the modal's own Submit run is the posting flow, and
-        // the new tab joins it as a section like any other.
+        // ordering (Updates → Deletes¹ → Creates → Deletes² → Reactivates).
+        // On Demote nothing about the incumbent's RECORD changes; after the
+        // create succeeds, Change insurance order opens with the new order
+        // filled in (D-214) and staff pick the appointments there.
         if (replacing) dropInsuranceTab(rank);
-        // The entered payer is named in the note (and carried on the panel via
-        // data-payer) — the Payer comparison row is gone, 2026-08-19 review.
         var newPayer = String(values['Payer'] || '').trim();
+        var demotedPolicy = demoting ? athenaPolicyAt(rank) : null;
+        addedPolicies[rank] = {
+          payer: newPayer,
+          // D-210's "Apply to all future appointments" choice (item 3).
+          updateAppointments: applyToFuture === 'yes',
+          replaced: replacing ? occupant : null,
+          demoted: demoting ? {
+            payer: occupant,
+            insuranceId: demotedPolicy && demotedPolicy.insuranceId,
+            toRank: otherRank,
+          } : null,
+        };
+        var applyText = applyToFuture === 'yes'
+          ? 'NextGen moves every future appointment to it.'
+          : 'No appointments change.';
         addInsuranceTab(
           rank,
           rankLabel(rank) + ' Insurance',
           defs,
           replacing
-            ? 'New policy: ' + newPayer + ' — replaces ' + occupant + '. The policy on file is cancelled and this one created in its place. NextGen assigns the insurance ID on create.'
+            ? 'New policy: ' + newPayer + ' — replaces ' + occupant + '. The policy on file is cancelled and this one created in its place; ' + applyText + ' NextGen assigns the insurance ID on create.'
             : demoting
-              ? 'New ' + rankLabel(rank).toLowerCase() + ' policy: ' + newPayer + ' — created in NextGen, which applies it to future appointments itself. ' + occupant + ' keeps its own record and moves to ' + otherRank + ' on the appointments you select.'
-              : 'New policy: ' + newPayer + ' — Not yet on file in NextGen; every value below posts as a new policy. NextGen assigns the insurance ID on create.',
+              ? 'New ' + rankLabel(rank).toLowerCase() + ' policy: ' + newPayer + ' — created in NextGen; ' + applyText + ' ' + occupant + ' keeps its own record; after the create, Change insurance order opens so you can move it to ' + otherRank + ' on the appointments you pick.'
+              : 'New policy: ' + newPayer + ' — Not yet on file in NextGen; every value below posts as a new policy, and ' + applyText.charAt(0).toLowerCase() + applyText.slice(1) + ' NextGen assigns the insurance ID on create.',
           newPayer
         );
         showInsuranceAddedBanner(
           replacing
-            ? rankLabel(rank) + ' insurance replaced — review the values below, then Submit to cancel ' + occupant + ' and create the new policy.'
+            ? rankLabel(rank) + ' insurance replaced — review the values below, then Post to cancel ' + occupant + ' and create the new policy.'
             : demoting
-              ? rankLabel(rank) + ' insurance added and ' + occupant + ' moves to ' + otherRank + ' — pick the future appointments to re-point on the Appointments tab, then Submit.'
-              : rankLabel(rank) + ' insurance added — review the values below, then Submit to create it in NextGen.'
+              ? rankLabel(rank) + ' insurance added — review the values below, then Post. Change insurance order opens after the create so you can move ' + occupant + ' to ' + otherRank + '.'
+              : rankLabel(rank) + ' insurance added — review the values below, then Post to create it in NextGen.'
         );
-        // The Appointments tab renders from plannedRepoint, so it has to be
-        // rebuilt now that a re-point exists.
-        if (demoting) refreshAppointmentsPostTab();
         closeAddForm();
       });
 
@@ -4262,18 +8412,41 @@
       footer.appendChild(cancel);
       footer.appendChild(submit);
     }
+    Object.keys(tabFooterSlots).forEach(function (k) { footer.appendChild(tabFooterSlots[k]); });
+    applyTabFooter();
 
     // 26C: delta-derived Submit. Active on any modal with at least one true
     // comparison tab (the full Post Data modal + all scoped variants); modals
     // built purely from custom-render tabs keep the plain "Submit".
     // N = fields whose CHOSEN value differs from athena's existing (data-delta,
-    // maintained per-row by comparisonRows); M = checked appointments on the
-    // 26B tab. "apply to M" is only mentioned when insurance deltas exist —
-    // the appointment application pushes the modal's resolved insurance values,
-    // so it only means something when insurance is changing. N = 0 disables
-    // Submit ("Nothing to post") regardless of M. Label only — the actual
-    // async posting with per-item results is 26D.
+    // maintained per-row by comparisonRows). N = 0 disables Submit ("Nothing
+    // to post"). (2026-11-14: the "· re-point M appointments" clause is gone
+    // with the re-point machinery — D-181/D-214.)
     var hasComparisonTabs = comparisonTabs.some(function (t) { return typeof t.render !== 'function'; });
+    function isCustomTab(key) {
+      return comparisonTabs.some(function (t) { return t.key === key && typeof t.render === 'function'; });
+    }
+    // Item 8: this tab would post a termination date before today.
+    function pastTerminationDelta(panel) {
+      return !!(panel && panel.querySelector('.comparison-field-row[data-delta="1"][data-past-termination="1"]'));
+    }
+    // Item 2 / D-213: the tab's Member ID change REPLACES the policy, and
+    // staff have not confirmed that exact value yet.
+    function replacePending(key) {
+      var panel = panels[key];
+      var row = panel && panel.querySelector('.comparison-field-row[data-delta="1"][data-member-id-kind="replace"]');
+      return !!row && replaceConfirmed[key] !== row.getAttribute('data-value');
+    }
+    function tabHasReplace(key) {
+      var panel = panels[key];
+      return !!(panel && panel.querySelector('.comparison-field-row[data-delta="1"][data-member-id-kind="replace"]'));
+    }
+    function memberIdKindOf(key) {
+      var panel = panels[key];
+      var row = panel && panel.querySelector('.comparison-field-row[data-delta="1"][data-member-id-kind]');
+      var k = row && row.getAttribute('data-member-id-kind');
+      return k || null;
+    }
     function refreshSubmitState() {
       if (!hasComparisonTabs) return;
       refreshTabPostButtons();
@@ -4282,36 +8455,29 @@
       body.querySelectorAll('.comparison-field-row[data-delta="1"]').forEach(function () {
         n += 1;
       });
-      var m = 0;
-      body.querySelectorAll('.post-appointment').forEach(function (cb) {
-        if (cb.checked && !cb.disabled) m += 1;
-      });
-      // Per-section breakdown beside the one-stop Submit \u2014 shown only when
+      // Per-section breakdown beside the one-stop Submit — shown only when
       // MORE THAN ONE section carries deltas, i.e. exactly when the button's
       // scope is wider than a single tab and could surprise.
+      var parts = [];
+      var pastTerm = false;
+      comparisonTabs.forEach(function (t) {
+        if (typeof t.render === 'function' || !panels[t.key]) return;
+        if (pastTerminationDelta(panels[t.key])) pastTerm = true;
+        var c = panels[t.key].querySelectorAll('.comparison-field-row[data-delta="1"]').length;
+        if (c) parts.push(t.label + ' ' + c);
+      });
       if (footerBreakdown) {
-        var parts = [];
-        comparisonTabs.forEach(function (t) {
-          if (typeof t.render === 'function' || !panels[t.key]) return;
-          var c = panels[t.key].querySelectorAll('.comparison-field-row[data-delta="1"]').length;
-          if (c) parts.push(t.label + ' ' + c);
-        });
-        footerBreakdown.textContent = parts.length > 1 ? 'Posts all tabs: ' + parts.join(' \u00B7 ') : '';
+        // A disabled Submit always says why (item 8).
+        footerBreakdown.textContent = pastTerm
+          ? PAST_TERMINATION_REASON
+          : (parts.length > 1 ? 'Posts all tabs: ' + parts.join(' · ') : '');
       }
-      if (n === 0) {
-        submit.textContent = 'Nothing to post';
+      if (n === 0 || pastTerm) {
+        submit.textContent = n === 0 ? 'Nothing to post' : 'Post ' + n + (n === 1 ? ' change' : ' changes');
         submit.disabled = true;
         css(submit, { opacity: '0.55', cursor: 'default' });
       } else {
-        var label = 'Post ' + n + (n === 1 ? ' update' : ' updates');
-        // "apply to M" now keys on a planned RE-POINT, not on any insurance
-        // delta (ruling 2026-08-13): field edits and creates reach appointments
-        // without a per-appointment call, so counting them here promised work
-        // the run correctly no longer does.
-        if (plannedRepoint && m > 0) {
-          label += ' \u00B7 re-point ' + m + (m === 1 ? ' appointment' : ' appointments');
-        }
-        submit.textContent = label;
+        submit.textContent = 'Post ' + n + (n === 1 ? ' change' : ' changes');
         submit.disabled = false;
         css(submit, { opacity: '1', cursor: 'pointer' });
       }
@@ -4319,9 +8485,9 @@
 
     // ---- Per-tab Post buttons (Craig, 2026-08-19) ---------------------------
     // Scope becomes STRUCTURAL: a button inside the Primary tab posts primary
-    // and nothing else \u2014 matching the wire protocol, where each rank is
-    // already its own POST /api/patient/insurance \u2192 orionPatientCoverageUpdate
-    // \u2192 athena PUT. The one-stop footer Submit stays only on all-tab modals
+    // and nothing else — matching the wire protocol, where each rank is
+    // already its own POST /api/patient/insurance → orionPatientCoverageUpdate
+    // → athena PUT. The one-stop footer Submit stays only on all-tab modals
     // (the full Post Data surface, whose charter is review-everything).
     // Lazily initialized: the tab render loop calls attachTabPostButton (a
     // hoisted declaration) BEFORE this line's assignment would run, so a plain
@@ -4331,15 +8497,17 @@
     function attachTabPostButton(key, panel) {
       if (!opts.perTabPosting || !panel) return;
       if (!tabPostButtons) tabPostButtons = {};
-      // The Appointments tab earns its button only once a re-point is planned
-      // (Demote) \u2014 before that the tab itself says there is nothing to apply.
-      if (key === 'appointments' && !plannedRepoint) return;
-      var isAppt = key === 'appointments';
-      var wrap = el('div');
+      // Custom-render tabs are read-only: no Post button.
+      if (isCustomTab(key)) return;
+      var wrap = el('div', 'tab-post-wrap');
       css(wrap, {
-        display: 'flex', justifyContent: 'flex-end', marginTop: '14px',
+        display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: '12px', marginTop: '14px',
         paddingTop: '12px', borderTop: '1px solid ' + THEME.borderSoft,
       });
+      // Item 8: a disabled Post states its reason BESIDE it (muted).
+      var reason = el('span', 'tab-post-reason', '');
+      css(reason, { fontSize: '12px', color: THEME.slate500, textAlign: 'right', minWidth: '0', flex: '1' });
+      wrap.appendChild(reason);
       var btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'tab-post-btn';
@@ -4362,30 +8530,80 @@
       Object.keys(tabPostButtons).forEach(function (key) {
         var btn = tabPostButtons[key];
         var panel = panels[key];
-        // A removed tab took its button with it \u2014 drop the stale handle.
+        // A removed tab took its button with it — drop the stale handle.
         if (!panel || !panel.contains(btn)) { delete tabPostButtons[key]; return; }
-        var enabled;
-        if (key === 'appointments') {
-          var m = 0;
-          panel.querySelectorAll('.post-appointment').forEach(function (cb) {
-            if (cb.checked && !cb.disabled) m += 1;
-          });
-          enabled = !!plannedRepoint && m > 0;
-          btn.textContent = enabled
-            ? 'Re-point ' + m + (m === 1 ? ' appointment' : ' appointments')
-            : 'Nothing to re-point';
-        } else {
-          var n = panel.querySelectorAll('.comparison-field-row[data-delta="1"]').length;
-          var rank = key === 'primary' ? 'primary' : 'secondary';
-          enabled = n > 0;
-          btn.textContent = enabled
-            ? 'Post ' + n + ' ' + rank + (n === 1 ? ' update' : ' updates')
-            : 'Nothing to post';
-        }
+        var n = panel.querySelectorAll('.comparison-field-row[data-delta="1"]').length;
+        var rank = key === 'primary' ? 'primary' : 'secondary';
+        var pastTerm = pastTerminationDelta(panel);
+        var enabled = n > 0 && !pastTerm;
+        // Item 2: a tab whose Member ID change replaces the policy says so on
+        // the button itself, so the confirmation is never a surprise.
+        btn.textContent = n === 0
+          ? 'Nothing to post'
+          : (tabHasReplace(key) && !pastTerm ? 'Replace policy\u2026' : 'Post ' + n + ' ' + rank + (n === 1 ? ' change' : ' changes'));
+        var reasonEl = btn.parentNode && btn.parentNode.querySelector('.tab-post-reason');
+        if (reasonEl) reasonEl.textContent = pastTerm ? PAST_TERMINATION_REASON : '';
         btn.disabled = !enabled;
         css(btn, enabled ? { opacity: '1', cursor: 'pointer' } : { opacity: '0.55', cursor: 'default' });
       });
     }
+
+    // ---- Item 2 / D-213: confirm a member-ID REPLACE before it posts -------
+    // Neutral box with an amber edge (the same look as Inactivate policy's
+    // confirmation), D-213's exact question, Cancel + Replace policy — only
+    // the Replace policy button carries the danger tone. Cancel just closes
+    // the box; nothing posts. The footer Submit (full Post Data modal) uses
+    // the same box on the first affected tab.
+    function confirmBox(msgText, goLabel, goClass, onGo, onCancel) {
+      var box = el('div');
+      box.setAttribute('role', 'alertdialog');
+      box.setAttribute('aria-label', goLabel);
+      css(box, {
+        marginTop: '12px', padding: '12px 14px', borderRadius: '8px',
+        border: '1px solid ' + THEME.border, borderLeft: '4px solid ' + THEME.amber, background: '#fff',
+      });
+      var msg = el('div', goClass + '-msg', msgText);
+      css(msg, { fontSize: '13px', color: THEME.slate900, marginBottom: '10px', lineHeight: '1.45' });
+      box.appendChild(msg);
+      var btns = el('div');
+      css(btns, { display: 'flex', justifyContent: 'flex-end', gap: '10px' });
+      var no = el('button', goClass + '-cancel', 'Cancel');
+      no.type = 'button';
+      css(no, {
+        background: '#fff', color: THEME.navy, border: '1px solid ' + THEME.navy, borderRadius: '8px',
+        padding: '6px 14px', fontSize: '13px', fontWeight: '600', cursor: 'pointer', fontFamily: 'inherit',
+      });
+      var go = el('button', goClass + '-go', goLabel);
+      go.type = 'button';
+      css(go, {
+        background: '#dc2626', color: '#fff', border: '1px solid #dc2626', borderRadius: '8px',
+        padding: '6px 14px', fontSize: '13px', fontWeight: '600', cursor: 'pointer', fontFamily: 'inherit',
+      });
+      no.addEventListener('click', function () { if (box.parentNode) box.parentNode.removeChild(box); if (onCancel) onCancel(); });
+      go.addEventListener('click', function () { if (box.parentNode) box.parentNode.removeChild(box); onGo(); });
+      btns.appendChild(no);
+      btns.appendChild(go);
+      box.appendChild(btns);
+      return { box: box, go: go };
+    }
+    function askReplaceConfirm(key, onConfirm) {
+      var panel = panels[key];
+      if (!panel) return;
+      activate(key);
+      var old = panel.querySelector('.ins-replace-confirm');
+      if (old && old.parentNode) old.parentNode.removeChild(old);
+      var row = panel.querySelector('.comparison-field-row[data-delta="1"][data-member-id-kind="replace"]');
+      var value = row ? row.getAttribute('data-value') : null;
+      var c = confirmBox(MEMBER_ID_REPLACE_CONFIRM_TEXT, 'Replace policy', 'ins-replace', function () {
+        replaceConfirmed[key] = value;
+        onConfirm();
+      });
+      c.box.className = 'ins-replace-confirm';
+      var wrap = panel.querySelector('.tab-post-wrap');
+      if (wrap) panel.insertBefore(c.box, wrap); else panel.appendChild(c.box);
+      c.go.focus();
+    }
+
     // Radios, custom inputs, and the 26B appointment checkboxes all bubble to
     // the body — one delegated pair covers every recompute trigger.
     body.addEventListener('change', refreshSubmitState);
@@ -4396,10 +8614,22 @@
     // Phase 1 (review) is the tabbed UI above. startPostRun captures the
     // resolved payload + runPatientId, flips the body to a sequential posting
     // view (rebuild-in-place, the 25D pattern), then settles into a results
-    // summary with the R-24 note and a Done footer. Esc / X / overlay / Cancel
+    // summary with the posted-via note and a Done footer. Esc / X / overlay / Cancel
     // are refused mid-run via the module postRunActive flag (closePostModal).
     function startPostRun(source, scopeKey) {
       if (postRunActive) return;
+      // D-213 gate (item 2): a member-ID REPLACE never posts without the
+      // confirmation; Replace policy re-enters with the value confirmed.
+      var awaiting = null;
+      comparisonTabs.forEach(function (t) {
+        if (awaiting || typeof t.render === 'function' || !panels[t.key]) return;
+        if (scopeKey && t.key !== scopeKey) return;
+        if (replacePending(t.key)) awaiting = t.key;
+      });
+      if (awaiting) {
+        askReplaceConfirm(awaiting, function () { startPostRun(source, scopeKey); });
+        return;
+      }
       // --- capture: per-section delta fields, in tab order. Zero-delta
       // sections are omitted — posting nothing isn't work to show.
       // `scopeKey` (per-tab posting, 2026-08-19) narrows the capture to ONE
@@ -4428,44 +8658,30 @@
         });
         if (deltas.length) sections.push({ key: t.key, label: t.label, deltas: deltas });
       });
-      // --- capture: the modal's RESOLVED insurance values — what the
-      // appointment rows write (each rank's chosen Payer / Member ID, delta or
-      // not: the applied set is the modal's CURRENT claim, exactly as the 25D
-      // flow applies the session's current set). A removed insurance tab
-      // resolves to null → the shared apply clears that coverage.
-      function resolvedRank(key) {
-        var panel = panels[key];
-        if (!panel) return null;
-        // Payer from the panel (data-payer — the Payer row is gone, 2026-08-19
-        // review); Member ID from its row, delta or not, as before.
-        var payer = panel.getAttribute('data-payer');
-        var memberId = null;
-        panel.querySelectorAll('.comparison-field-row').forEach(function (row) {
-          if (row.getAttribute('data-field') === 'Member ID') memberId = row.getAttribute('data-value');
-        });
-        return payer && payer !== '—' ? { payer: payer, memberId: memberId } : null;
-      }
-      var resolvedInsurance = { primary: resolvedRank('primary'), secondary: resolvedRank('secondary') };
-      // --- capture: checked appointments — ONLY when this run re-points coverage
-      // (ruling of record 2026-08-13; see the block above buildAppointmentsPostTabDef).
-      // Previously gated on `insDeltaCount > 0`, i.e. any insurance field delta,
-      // which posted a per-appointment PUT for edits that propagate on their own
-      // and for creates athena already applies itself.
-      var selectedAppts = [];
-      // A rank-scoped run never re-points (that is the Appointments tab's own
-      // button); the unscoped footer Submit keeps collecting them as before.
-      if (plannedRepoint && (!scopeKey || scopeKey === 'appointments')) {
-        body.querySelectorAll('.post-appointment').forEach(function (cb) {
-          if (cb.checked && !cb.disabled) {
-            var id = cb.getAttribute('data-appt-id');
-            APPOINTMENTS.forEach(function (a) { if (a.id === id) selectedAppts.push(a); });
-          }
-        });
-      }
+      // (2026-11-14: the run no longer captures "resolved insurance" or
+      // checked appointments — appointment re-pointing left the post modals
+      // for Change insurance order, D-181/D-214.)
       // Nothing captured = nothing to run (the buttons are disabled at zero;
-      // this is the parity guard). An appointments-scoped run legitimately has
-      // ZERO sections — only checked rows.
-      if (!sections.length && !selectedAppts.length) return;
+      // this is the parity guard).
+      if (!sections.length) return;
+      // Item 8 parity guard: a past termination date never posts.
+      if (sections.some(function (sct) { return pastTerminationDelta(panels[sct.key]); })) return;
+      // Each section carries what it IS (2026-11-14): a create (a policy added
+      // in this modal — D-210's apply choice rides it), or an update of the
+      // policy on file whose member-ID change is an update or a confirmed
+      // replace (D-213).
+      sections.forEach(function (sct) {
+        var added = addedPolicies[sct.key];
+        if (added) {
+          sct.create = { updateAppointments: typeof added.updateAppointments === 'boolean' ? added.updateAppointments : null };
+        } else {
+          sct.memberIdChange = memberIdKindOf(sct.key);
+          if (sct.memberIdChange === 'replace') {
+            var mrow = panels[sct.key].querySelector('.comparison-field-row[data-delta="1"][data-member-id-kind="replace"]');
+            sct.replaceConfirmed = !!mrow && replaceConfirmed[sct.key] === mrow.getAttribute('data-value');
+          }
+        }
+      });
       var runPatientId = currentAthenaContext && currentAthenaContext.patientId;
       // Run-scoped patient binding: EVERY completion side effect (the
       // completion notify, the appointments-card re-render, the caller's
@@ -4480,7 +8696,6 @@
         athenaPatientId: runPatientId,
         profilePatientId: currentPatient && currentPatient.id,
         sections: sections.map(function (s) { return { key: s.key, deltas: s.deltas }; }),
-        appointments: selectedAppts.map(function (a) { return a.id; }),
       });
 
       postRunActive = true;
@@ -4519,7 +8734,7 @@
           border: '1px solid ' + THEME.borderSoft, borderRadius: '8px',
           padding: '10px 12px', background: '#fff',
         });
-        var label = el('div', null, s.label + ' \u2014 ' + s.deltas.length + (s.deltas.length === 1 ? ' update' : ' updates'));
+        var label = el('div', null, s.label + ' \u2014 ' + s.deltas.length + (s.deltas.length === 1 ? ' change' : ' changes'));
         css(label, { fontSize: '13px', fontWeight: '600', color: THEME.slate900 });
         var result = el('span', null, 'Queued');
         css(result, { fontSize: '12px', color: THEME.slate500 });
@@ -4527,15 +8742,6 @@
         row.appendChild(result);
         listWrap.appendChild(row);
         return { section: s, resultEl: result };
-      });
-      // …then one row per selected appointment — the SHARED 25D/26B row
-      // builder + shared result styler, locked for the run.
-      var apptStates = selectedAppts.map(function (a) {
-        var st = buildAppointmentSelectRow(a, {});
-        st.cb.checked = true;
-        st.cb.disabled = true;
-        listWrap.appendChild(st.row);
-        return st;
       });
 
       function bailOut() {
@@ -4548,94 +8754,15 @@
       }
 
       var updatesPosted = 0;
-      var apptResults = [];
+      // Insurance sections athena CONFIRMED this run (live 'posted' with no
+      // failed/uncertain operation, or the simulated mock) — the only posts
+      // that may trigger the "Update appointments to match?" offer (D-220).
+      var insuranceSucceeded = [];
       var idx = 0;
-      // Demographic modal label -> orionPatientDemographicsUpdate input key.
-      // Only these fields post live (2026-08-05, platform PR #2929) — the rest
-      // are honestly reported as "not wired": coded fields (race/ethnicity/
-      // marital status; language's row was removed 2026-08-19) need label→code
-      // maps, and SSN is masked in the modal. 2026-08-20 (Craig): Full name
-      // and Address post as source-backed COMPOSED rows — their granular wire
-      // keys (first/middle/last name + the five address fields) ride the
-      // delta's `parts` and bypass this label map; emergency contact stays
-      // unwired (its wire field is itself a single composed contactname —
-      // no parts to back it). Keep in lockstep with
-      // ORION_WRITABLE_DEMOGRAPHIC_FIELDS in server.js.
-      var DEMOGRAPHIC_POST_FIELD_KEYS = {
-        'Preferred name': 'preferred_name',
-        'Date of birth': 'date_of_birth',
-        'Sex': 'gender',
-        // 'Gender identity' REMOVED 2026-08-19 (Craig's field-set review) —
-        // its display row is gone, so the label can never reach a delta.
-        'Mobile phone': 'mobile_phone',
-        'Home phone': 'home_phone',
-        'Email': 'email',
-      };
-      // LIVE demographic post: app → server → orionPatientDemographicsUpdate
-      // → Orion → athena PUT (partial update — only the changed, wired fields
-      // are sent; the server drops empties so nothing is ever cleared). A 409
-      // means the live lane isn't configured — fall back to the simulated
-      // posting so credential-less demos behave exactly as before.
-      function postDemographicSectionLive(item, done) {
-        var fields = {};
-        var wiredDeltas = [];
-        var unwired = 0;
-        item.section.deltas.forEach(function (f) {
-          // Composed rows (Full name / Address, 2026-08-20) carry their
-          // chosen source's granular parts — spread the wire keys verbatim.
-          if (f.parts && Object.keys(f.parts).length) {
-            Object.keys(f.parts).forEach(function (k) { fields[k] = f.parts[k]; });
-            wiredDeltas.push(f);
-            return;
-          }
-          var key = DEMOGRAPHIC_POST_FIELD_KEYS[f.field];
-          if (key) { fields[key] = f.value; wiredDeltas.push(f); }
-          else unwired += 1;
-        });
-        function simulate() {
-          item.section.deltas.forEach(function (f) {
-            ATHENA_POSTED_OVERRIDES[f.tab + '|' + f.field] = f.value;
-          });
-          updatesPosted += item.section.deltas.length;
-          setRunResultState(item.resultEl, 'updated', 'Posted (simulated)');
-          done();
-        }
-        if (!wiredDeltas.length) { simulate(); return; }
-        fetch('/api/patient/demographics', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ fields: fields }),
-        })
-          .then(function (res) {
-            return res.json().catch(function () { return {}; }).then(function (body) {
-              return { status: res.status, body: body };
-            });
-          })
-          .then(function (r) {
-            if (!currentAthenaContext || currentAthenaContext.patientId !== runPatientId) { bailOut(); return; }
-            if (r.status === 409 && r.body && r.body.error === 'live_lane_not_configured') { simulate(); return; }
-            if (r.status === 200 && r.body && r.body.posted) {
-              // Only the fields athena CONFIRMED move into the posted
-              // overrides — unwired deltas stay visible as diffs.
-              wiredDeltas.forEach(function (f) {
-                ATHENA_POSTED_OVERRIDES[f.tab + '|' + f.field] = f.value;
-              });
-              updatesPosted += wiredDeltas.length;
-              var label = 'Posted ' + wiredDeltas.length + ' to NextGen';
-              if (unwired > 0) label += ' · ' + unwired + ' not wired for live posting';
-              setRunResultState(item.resultEl, 'updated', label);
-            } else {
-              var msg = (r.body && r.body.message) ? r.body.message : 'Posting failed (HTTP ' + r.status + ').';
-              setRunResultState(item.resultEl, 'failed', 'Failed — ' + msg);
-            }
-            done();
-          })
-          .catch(function (err) {
-            if (!currentAthenaContext || currentAthenaContext.patientId !== runPatientId) { bailOut(); return; }
-            setRunResultState(item.resultEl, 'failed', 'Failed — ' + (err && err.message ? err.message : 'network error'));
-            done();
-          });
-      }
+      // The Demographic section no longer posts from here: since the M2
+      // rebuild (2026-12-05) the Demographic tab is custom-rendered
+      // (m2DemographicTabDef) and posts from its own review step through the
+      // same live write (POST /api/patient/demographics).
       // Insurance modal label -> OrionCoverageItemInput field key. Only these
       // post live (2026-08-14, platform PR #3110 / FR-154). Every other row is
       // infoOnly (Plan name, Insurance type, Last verified) and never produces
@@ -4705,6 +8832,7 @@
           });
           insuranceChangedManually = true;
           updatesPosted += item.section.deltas.length;
+          reflectInsuranceSectionPosted(item.section);
           setRunResultState(item.resultEl, 'updated', 'Posted (simulated)');
           done();
         }
@@ -4742,11 +8870,27 @@
         // platform relaxes it for coverage_id-targeted items (ask filed with
         // Linnea) — the app deliberately builds to the CORRECT contract, not
         // to the over-strict one.
+        // 2026-11-14: the item says what it is. A create carries D-210's
+        // `updateAppointments` (the server forwards it as athena's
+        // updateappointments; live create is still refused until C-07's
+        // package lookup exists). An update states its member-ID change
+        // (D-213); the server re-derives the kind itself and refuses an
+        // unconfirmed replace.
+        var coverageItem = { priority: priority, fields: fields };
+        if (item.section.create) {
+          coverageItem.create = true;
+          coverageItem.updateAppointments = item.section.create.updateAppointments;
+        } else if (item.section.memberIdChange) {
+          coverageItem.memberIdChange = item.section.memberIdChange;
+          // replaceConfirmed only after staff confirmed THIS value in the
+          // D-213 box (the gate at the top of startPostRun guarantees it).
+          if (item.section.memberIdChange === 'replace' && item.section.replaceConfirmed) coverageItem.replaceConfirmed = true;
+        }
         fetch('/api/patient/insurance', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            coverages: [{ priority: priority, fields: fields }],
+            coverages: [coverageItem],
             ...(encounterDate ? { serviceDate: encounterDate } : {}),
           }),
         })
@@ -4758,6 +8902,19 @@
           .then(function (r) {
             if (!currentAthenaContext || currentAthenaContext.patientId !== runPatientId) { bailOut(); return; }
             if (r.status === 409 && r.body && r.body.error === 'live_lane_not_configured') { simulate(); return; }
+            var createRefused = r.status === 400 && r.body && r.body.error === 'nothing_to_post' &&
+              Array.isArray(r.body.skippedFields) && r.body.skippedFields.some(function (sk) {
+                return sk && sk.reason === 'create_requires_athena_package_id';
+              });
+            if (createRefused && item.section.create) {
+              // C-07: live create is blocked on the platform-side package
+              // lookup — the honest refusal, never a fake success (PM-60
+              // "Payer has no athena package").
+              setRunResultState(item.resultEl, 'failed',
+                'Not created — this payer can’t be added from here yet (NextGen package lookup pending)');
+              done();
+              return;
+            }
             if (r.status === 400 && r.body && r.body.error === 'nothing_to_post') {
               // Live lane IS configured but this item is unpostable (the demo
               // placeholder package id is the expected cause). Never
@@ -4789,6 +8946,7 @@
               });
               insuranceChangedManually = true;
               updatesPosted += wiredDeltas.length;
+              reflectInsuranceSectionPosted(item.section);
               var label = 'Posted ' + wiredDeltas.length + ' to NextGen';
               if (unwired > 0) label += ' · ' + unwired + ' not wired for live posting';
               setRunResultState(item.resultEl, 'updated', label);
@@ -4805,7 +8963,7 @@
           });
       }
       function stepSection() {
-        if (idx >= sectionItems.length) { idx = 0; stepAppt(); return; }
+        if (idx >= sectionItems.length) { finishRun(); return; }
         var item = sectionItems[idx];
         setRunResultState(item.resultEl, 'pending', 'Posting\u2026');
         seqTimer = setTimeout(function () {
@@ -4824,61 +8982,149 @@
           // moved into it, firing on live and simulated posts alike).
           // 'failed' stays a REAL code path (R-25), and the credential-less
           // 409 fallback preserves the old mock behavior verbatim.
-          if (item.section.key === 'demographic') {
-            postDemographicSectionLive(item, function () { idx += 1; stepSection(); });
-            return;
-          }
           // Only primary/secondary reach here: the capture loop skips
           // custom-render tabs, and those are the only other comparison tabs.
           postInsuranceSectionLive(item, function () { idx += 1; stepSection(); });
         }, 600);
       }
-      function stepAppt() {
-        if (idx >= apptStates.length) { finishRun(); return; }
-        var st = apptStates[idx];
-        setRunResultState(st.result, 'pending', 'Updating\u2026');
-        seqTimer = setTimeout(function () {
-          seqTimer = null;
-          if (!currentAthenaContext || currentAthenaContext.patientId !== runPatientId) { bailOut(); return; }
-          // The same INDIVIDUAL PUT/POST /appointments/{appointmentid}/
-          // insurances call as the 25D card flow — the SHARED parametrized
-          // apply, fed the MODAL'S resolved values (not session-current).
-          var outcome = 'updated'; // deterministic mock; 'failed' stays real (R-25)
-          if (outcome === 'updated') {
-            applyInsuranceUpdateToAppointment(st.appt, resolvedInsurance);
-            st.insLine.textContent = insuranceLineText(st.appt);
+      // A confirmed insurance post, reflected into the session's athena-side
+      // state (2026-11-14). An update keeps the policy's insurance ID; a
+      // member-ID REPLACE and a create mint a new one (athena creates a new
+      // record); a create with "Apply to all future appointments" = yes moves
+      // every upcoming non-cancelled appointment to it at its rank, which is
+      // what athena's updateappointments does. (Mock ids — the live create
+      // returns athena's, Q-10.) Called for live AND simulated successes.
+      function reflectInsuranceSectionPosted(section) {
+        var rank = section.key === 'primary' ? 'primary' : 'secondary';
+        var added = addedPolicies[rank];
+        if (added) {
+          var newPolicy = { insuranceId: nextMockInsuranceId(), name: added.payer };
+          // Replace cancels the incumbent; demote leaves its record alone.
+          var incumbent = athenaPolicyAt(rank);
+          if (added.replaced && incumbent) insPolicyCancelled(incumbent.insuranceId);
+          INS_POLICY_OVERRIDES[rank] = newPolicy;
+          insPolicyCreated(newPolicy);
+          if (added.updateAppointments) {
+            athenaApplyCreatedPolicyToFuture(runPatientId, rank,
+              { payer: newPolicy.name, memberId: null, insuranceId: newPolicy.insuranceId });
           }
-          setRunResultState(st.result, outcome, outcome === 'updated' ? 'Updated' : 'Failed');
-          apptResults.push(outcome);
-          idx += 1;
-          stepAppt();
-        }, 600);
+          section.createdPolicy = newPolicy;
+          if (added.demoted) section.demotedFrom = added.demoted;
+          delete addedPolicies[rank];
+        } else if (section.memberIdChange === 'replace') {
+          var cur = athenaPolicyAt(rank);
+          if (cur) insPolicyCancelled(cur.insuranceId);
+          INS_POLICY_OVERRIDES[rank] = { insuranceId: nextMockInsuranceId(), name: cur ? cur.name : insurancePolicyName(runPatient, rank) };
+          insPolicyCreated(INS_POLICY_OVERRIDES[rank]);
+        }
+        insuranceSucceeded.push(section);
       }
 
-      // --- Phase 3: settled results — summary + R-24 note + Done footer ---
+      // --- Phase 3: settled results — summary + posted-via note + Done footer ---
+      // ---- After a successful post: appointments follow-up (2026-11-14) ----
+      // D-214: a created policy whose incumbent was DEMOTED opens Change
+      // insurance order with the new order filled in — staff pick the
+      // appointments and confirm there (D-187). That IS the follow-up, so the
+      // D-212 offer is not shown on top of it.
+      // D-212 / D-217..D-220, D-222 (story PM-79): otherwise, after a
+      // successful insurance update or new policy, upcoming (today on, not
+      // cancelled) appointments that don't match the posted order by athena
+      // insurance ID (D-218) are offered for review. No offer after a failed
+      // or uncertain post, after an inactivation (no run at all), for a
+      // patient no longer in context, or when every upcoming appointment
+      // matches. Not now covers this post only (no remembered state).
+      function offerAppointmentFollowUp() {
+        if (!insuranceSucceeded.length) return;
+        if (!currentAthenaContext || currentAthenaContext.patientId !== runPatientId) return;
+        var order = athenaPolicyOrder();
+        var demoteSection = null;
+        insuranceSucceeded.forEach(function (sct) { if (sct.createdPolicy && sct.demotedFrom) demoteSection = sct; });
+        if (demoteSection) {
+          var d = demoteSection.demotedFrom;
+          var cioOrder = {};
+          cioOrder[demoteSection.key] = demoteSection.createdPolicy;
+          cioOrder[d.toRank] = { insuranceId: d.insuranceId, name: d.payer };
+          var cioNote = el('div', 'post-cio-opened',
+            'Change insurance order opened with the new order (' + policyOrderText(cioOrder) + '). Pick the appointments to move ' + d.payer + ' to ' + d.toRank + ' there.');
+          cioNote.setAttribute('role', 'status');
+          css(cioNote, { marginTop: '12px', fontSize: '12px', color: THEME.slate900 });
+          body.appendChild(cioNote);
+          openChangeInsuranceOrder({ order: cioOrder, appointmentIds: [], source: 'demote' });
+          return;
+        }
+        var notMatching = appointmentsNotMatching(order);
+        if (!notMatching.length) return;
+        var n = notMatching.length;
+        var offer = el('div', 'appt-match-offer');
+        offer.setAttribute('role', 'status');
+        offer.setAttribute('data-count', String(n));
+        css(offer, {
+          marginTop: '12px', padding: '12px 14px', borderRadius: '8px',
+          border: '1px solid ' + THEME.infoBorder, background: THEME.infoBg,
+        });
+        var q = el('div', 'appt-match-offer-title', 'Update appointments to match?');
+        css(q, { fontFamily: THEME.headingFont, fontSize: '14px', fontWeight: '600', color: THEME.slate900, marginBottom: '4px' });
+        offer.appendChild(q);
+        var detail = el('div', 'appt-match-offer-text',
+          n + ' upcoming ' + (n === 1 ? 'appointment doesn’t' : 'appointments don’t') +
+          ' match the new order (' + policyOrderText(order) + ').');
+        css(detail, { fontSize: '12px', color: THEME.slate900, marginBottom: '10px' });
+        offer.appendChild(detail);
+        var btnRow = el('div');
+        css(btnRow, { display: 'flex', justifyContent: 'flex-end', gap: '10px', flexWrap: 'wrap' });
+        var notNow = el('button', 'appt-match-not-now', 'Not now');
+        notNow.type = 'button';
+        css(notNow, {
+          background: '#fff', color: THEME.navy, border: '1px solid ' + THEME.navy, borderRadius: '8px',
+          padding: '6px 14px', fontSize: '13px', fontWeight: '600', cursor: 'pointer', fontFamily: 'inherit',
+        });
+        var review = el('button', 'appt-match-review', 'Review appointments');
+        review.type = 'button';
+        css(review, {
+          background: THEME.navy, color: '#fff', border: '1px solid ' + THEME.navy, borderRadius: '8px',
+          padding: '6px 14px', fontSize: '13px', fontWeight: '600', cursor: 'pointer', fontFamily: 'inherit',
+        });
+        notNow.addEventListener('click', function () {
+          if (offer.parentNode) offer.parentNode.removeChild(offer);
+        });
+        review.addEventListener('click', function () {
+          openChangeInsuranceOrder({
+            order: order,
+            appointmentIds: notMatching.map(function (a) { return a.id; }),
+            source: 'offer',
+          });
+        });
+        btnRow.appendChild(notNow);
+        btnRow.appendChild(review);
+        offer.appendChild(btnRow);
+        body.appendChild(offer);
+      }
+
       function finishRun() {
         postRunActive = false;
-        var apptsUpdated = apptResults.filter(function (r) { return r === 'updated'; }).length;
-        var summary = updatesPosted + (updatesPosted === 1 ? ' update posted' : ' updates posted');
-        if (apptStates.length) {
-          summary += ' \u00B7 ' + apptsUpdated + (apptsUpdated === 1 ? ' appointment updated' : ' appointments updated');
-        }
+        // D-362 (Craig 2026-12-05): every Post Data count says "change", never
+        // "update" ("Nothing to post" and "Replace policy…" are unchanged).
+        var summary = updatesPosted + (updatesPosted === 1 ? ' change posted' : ' changes posted');
         summaryStatus.textContent = summary;
         css(summaryStatus, {
           display: 'block', fontSize: '12px', fontWeight: '700',
           color: '#16a34a', background: 'rgba(22,163,74,0.08)',
           border: '1px solid rgba(22,163,74,0.35)', borderRadius: '6px', padding: '7px 10px',
         });
-        // R-24: nothing pushes synchronously into the athena UI.
-        var r24 = el('div', null, 'Posted via FrontRunner. Changes appear in NextGen after a manual refresh there.');
-        css(r24, { fontSize: '12px', color: THEME.slate500, fontStyle: 'italic', marginTop: '10px' });
-        body.appendChild(r24);
+        var postedVia = el('div', null, 'Posted via FrontRunner.');
+        css(postedVia, { fontSize: '12px', color: THEME.slate500, fontStyle: 'italic', marginTop: '10px' });
+        body.appendChild(postedVia);
         // Posted-stamp — surfaces in the review phase on later opens.
         lastPostState = {
           date: rtvToday(),
-          summary: updatesPosted + (updatesPosted === 1 ? ' update' : ' updates') +
-            (apptStates.length ? ' \u00B7 ' + apptsUpdated + (apptsUpdated === 1 ? ' appointment' : ' appointments') : ''),
+          summary: updatesPosted + (updatesPosted === 1 ? ' change' : ' changes'),
         };
+        // A create with "Apply to all future appointments" = yes moved the
+        // upcoming appointments (mock reflection) — the card re-renders on close.
+        var apptsChanged = insuranceSucceeded.some(function (sct) {
+          return sct.create && sct.create.updateAppointments;
+        });
+        offerAppointmentFollowUp();
         // Completion notify (the Step-13 refresh pattern, moved here from the
         // old fire-and-close submitPost): fired ONCE by closePostModal on any
         // close (Done / X / Esc / overlay); re-renders the appointments card
@@ -4910,10 +9156,12 @@
               // the id athena knows. Key renamed so profile ids can't
               // silently come back.
               athenaPatientId: runPatientId,
-              postedAppointments: apptStates.map(function (st2) { return st2.appt.id; }),
+              // No per-appointment call is ever made from a post modal any
+              // more (2026-11-14) — re-pointing is Change insurance order's.
+              postedAppointments: [],
             });
           } catch (e) { /* no-op outside athenaOne */ }
-          if (apptsUpdated > 0 && runPatient) {
+          if (apptsChanged && runPatient) {
             renderAppointmentsCard(runPatient);
             wireCollapsibleCards();
           }
@@ -5010,14 +9258,20 @@
       title: 'Post Data',
       sub: p.mrn ? p.name.full + ' · MRN ' + bareMrn(p.mrn) : p.name.full,
       comparisonTabs: [
-        { key: 'demographic', label: 'Demographic', defs: buildDemographicDefs(p) },
-        { key: 'primary', label: 'Primary Insurance', defs: buildInsuranceDefs(p, 'primary'), payer: (p.insurance && p.insurance.primary && p.insurance.primary.payer) || null },
-        { key: 'secondary', label: 'Secondary Insurance', defs: buildInsuranceDefs(p, 'secondary'), payer: (p.insurance && p.insurance.secondary && p.insurance.secondary.payer) || null },
-        // NextGen: N-level coverage — Tertiary gets its own tab when present.
+        // M2 (2026-12-05): the ONE Demographic tab definition, shared with
+        // the Demographic Data modal. It posts from its own review step, so
+        // the footer Submit on the insurance tabs carries insurance only.
+        m2DemographicTabDef(p, {}),
+        { key: 'primary', label: 'Primary Insurance', defs: buildInsuranceDefs(p, 'primary'), payer: insurancePolicyName(p, 'primary') },
+        { key: 'secondary', label: 'Secondary Insurance', defs: buildInsuranceDefs(p, 'secondary'), payer: insurancePolicyName(p, 'secondary') },
       ].concat(p.insurance && p.insurance.tertiary ? [
-        { key: 'tertiary', label: 'Tertiary Insurance', defs: buildInsuranceDefs(p, 'tertiary'), payer: p.insurance.tertiary.payer || null },
+        // NextGen: coverage to tertiary (SC-DAT-02).
+        { key: 'tertiary', label: 'Tertiary Insurance', defs: buildInsuranceDefs(p, 'tertiary'), payer: insurancePolicyName(p, 'tertiary') },
       ] : []).concat([
-        // NextGen: no appointment reads, so no Appointments tab in Post Data.
+        // CHANGE-INSURANCE-ORDER (D-181): the Appointments tab is gone from this
+        // modal — there's no separate choice of appointments in the post modal.
+        // A new policy applies to future appointments in athena when created;
+        // staff keep it off particular appointments with Change insurance order.
       ]),
       initialTab: initialTab || 'demographic',
     }));
@@ -5072,18 +9326,6 @@
   // with no MRF rate, an unavailable benefit design — is surfaced honestly (e.g.
   // "Rate not available") rather than guessed.
   // ===========================================================================
-
-  // Status-badge palette — orphaned by the 24A cull, ADOPTED by Step 24D1 for
-  // the Claim Validation status badges (tidier than leaving it dead). Keys are
-  // now the claim statuses; the amber/green tone values are the original shared
-  // pill tones, the blue "overridden" tone is a 24D1 addition in the same style.
-  // Style pass 2026-10-21: an override is a manual staff action, so it takes
-  // the platform "special" tone (6.34:1); icon = the leading chip icon class.
-  var CV_STATUS_TONES = {
-    'Held for review': { bg: 'hsl(48 96% 89%)', fg: 'hsl(26 90% 37%)', border: 'hsl(48 97% 77%)', icon: 'chip-icon-warn' },
-    'Ready to submit': { bg: 'hsl(152 76% 90%)', fg: 'hsl(163 94% 24%)', border: 'hsl(149 80% 84%)', icon: 'chip-icon-check' },
-    'Reviewed & overridden': { bg: 'hsl(226 100% 94%)', fg: 'hsl(244 58% 51%)', border: 'hsl(228 96% 89%)', icon: '' },
-  };
 
   // ===========================================================================
   // Real-Time Verification (PROTOTYPE)
@@ -5458,14 +9700,6 @@
       phone: '1-800-521-2227',
       verifiedDate: '01/15/2026', // last-known (pre-verification) stamp
     },
-    tertiary: {
-      copay: '$0',
-      coinsurance: '$0',
-      planType: 'Medicaid',
-      inNetwork: true,
-      phone: '1-800-964-2777',
-      verifiedDate: '03/05/2026',
-    },
     secondary: {
       copay: '$25 primary',
       coinsurance: '30% after deductible',
@@ -5549,7 +9783,7 @@
       head.appendChild(names);
       var pills = el('div', 'ins-pills');
       if (/^active/i.test(data.status || '')) pills.appendChild(el('span', 'ins-pill ins-pill-active chip-icon-check', 'Active'));
-      pills.appendChild(el('span', 'ins-pill ins-pill-rank', rank === 'primary' ? 'Primary' : rank === 'secondary' ? 'Secondary' : rank === 'tertiary' ? 'Tertiary' : 'Coverage ' + rank));
+      pills.appendChild(el('span', 'ins-pill ins-pill-rank', rank === 'primary' ? 'Primary' : rank === 'tertiary' ? 'Tertiary' : 'Secondary'));
       head.appendChild(pills);
       block.appendChild(head);
 
@@ -5593,8 +9827,8 @@
     var ins = (p && p.insurance) || {};
     if (ins.primary) wrap.appendChild(planBlock('primary', ins.primary, INSURANCE_CARD_ENRICHMENT.primary || {}));
     if (ins.secondary) wrap.appendChild(planBlock('secondary', ins.secondary, INSURANCE_CARD_ENRICHMENT.secondary || {}));
-    // NextGen: coverages are N-level (ranked by defaultCob), not just two.
-    if (ins.tertiary) wrap.appendChild(planBlock('tertiary', ins.tertiary, INSURANCE_CARD_ENRICHMENT.tertiary || {}));
+    // NextGen: coverage to tertiary (SC-DAT-02).
+    if (ins.tertiary) wrap.appendChild(planBlock('tertiary', ins.tertiary, INSURANCE_CARD_ENRICHMENT.tertiary || INSURANCE_CARD_ENRICHMENT.secondary || {}));
     host.appendChild(wrap);
   }
   function rtvAllPassed() { return rtvPassCount() === RTV_SERVICES.length; }
@@ -6489,8 +10723,14 @@
     // the Post Data remedy, and the RTV modal's scoped run cannot disagree.
     // Discovery FINDING the correct insurance is also what sets the causal
     // flag — one source of truth, before the eligibility outcome is stamped.
-    if (serviceRan('discovery')) insuranceDiscovered = true;
-    var eligibilityIncluded = serviceRan('discovery') && !serviceRan('eligibility');
+    // Insurance Discovery step 3 (Craig 2026-12-06, item 2): A-C1 applies
+    // only when discovery FOUND coverage. A run that found none, or could not
+    // conclude, includes no eligibility data: it sets no causal flag and
+    // stamps no eligibility. opts.discoveryFoundCoverage defaults to true, so
+    // every other caller (readiness panel, RTV modal) behaves as before.
+    var discoveryFoundCoverage = opts.discoveryFoundCoverage !== false;
+    if (serviceRan('discovery') && discoveryFoundCoverage) insuranceDiscovered = true;
+    var eligibilityIncluded = serviceRan('discovery') && !serviceRan('eligibility') && discoveryFoundCoverage;
     var stampKeys = eligibilityIncluded ? runKeys.concat(['eligibility']) : runKeys;
     function serviceStamped(key) { return stampKeys.indexOf(key) !== -1; }
     // Flip the card to its post-run state.
@@ -6538,8 +10778,30 @@
     //     eligibility data always stamps a pass.)
     //   - Demographics' >180-day staleness signal (buildReadiness, untouched)
     //     reads the same stamped date — no separate assignment needed.
+    // Insurance Discovery step 3 (Craig 2026-12-06, 3 of 7): a discovery run
+    // that completed without a conclusive answer is NOT a pass — the platform
+    // calls it partial. Its date still moves (the run happened); the reason
+    // is the platform's verdict. Null for every other key and run.
+    function inconclusiveFor(key) {
+      return key === 'discovery' && opts.discoveryInconclusive ? opts.discoveryInconclusive : null;
+    }
     stampCheck(stampKeys, function (key, entry) {
       if (key === 'eligibility') {
+        // Eligibility handoff 2026-12-05 (step 6): a scenario patient can
+        // force the outcome of a run that actually ran eligibility — "couldn't
+        // be completed" (Try again) or a record problem. Every other patient
+        // has no forced outcome and takes the existing rule below, unchanged.
+        var forced = serviceRan('eligibility') ? takeForcedEligibilityOutcome() : null;
+        if (forced) {
+          var forcedFail = forced.result === 'failed' || forced.result === 'not_verified';
+          entry.result = forcedFail ? 'fail' : 'pass';
+          entry.detail = forcedFail ? (forced.summary || forced.reason) : null;
+          return;
+        }
+        // A forced failure's wording must not outlive it (the rule below
+        // keeps an existing detail).
+        if (ELIG_STORE.forcedDetail && entry.detail === ELIG_STORE.forcedDetail) entry.detail = null;
+        ELIG_STORE.forcedDetail = null;
         if (insuranceDiscovered || entry.result === 'pass') {
           entry.result = 'pass';
           entry.detail = null;
@@ -6549,14 +10811,21 @@
         }
         return;
       }
-      entry.result = 'pass';
-      entry.detail = null;
+      entry.result = inconclusiveFor(key) ? 'fail' : 'pass';
+      entry.detail = inconclusiveFor(key) || null;
     });
+    // Eligibility handoff 2026-12-05 (step 3): a run that actually ran
+    // eligibility is kept as a check with its stored response, so "View
+    // response" can open it. Additive — the run's outcome is not touched.
+    // (Eligibility that arrived as discovery's included data is a discovery
+    // run, not an eligibility check.)
+    ELIG_STORE.lastRun = null;
+    if (serviceRan('eligibility')) recordEligibilityCheck();
     // Step 13: this is the SINGLE run path for every trigger — so re-pull
     // FrontRunner data once, after the run's own state changes above are
     // applied. Nothing auto-runs (ST-C4 §2), so the refresh's re-render cannot
-    // fire anything (no loop).
-    refreshFrontRunnerData();
+    // fire anything (no loop). Returns the refresh's promise (discovery step 3).
+    return refreshFrontRunnerData();
   }
 
   function openRealTimeVerificationModal() {
@@ -6604,7 +10873,7 @@
     dialog.setAttribute('aria-labelledby', 'post-modal-title');
     css(dialog, {
       // Step 11: cap at the athena embed iframe width (~600px) — see note above.
-      background: '#fff', borderRadius: '12px', width: '100%', maxWidth: '600px', maxHeight: '90vh',
+      background: '#fff', borderRadius: '12px', width: '100%', maxWidth: 'min(760px, 100%)', maxHeight: '90vh',
       display: 'flex', flexDirection: 'column', overflow: 'hidden', boxShadow: '0 20px 45px rgba(0,0,0,0.28)',
     });
 
@@ -8895,7 +13164,7 @@
     dialog.setAttribute('aria-label', 'Good Faith Estimates');
     css(dialog, {
       // Step 11: cap at the athena embed iframe width (~600px) — see note above.
-      background: '#ffffff', borderRadius: '12px', width: '100%', maxWidth: '600px',
+      background: '#ffffff', borderRadius: '12px', width: '100%', maxWidth: 'min(760px, 100%)',
       maxHeight: '90vh', display: 'flex', flexDirection: 'column',
       boxShadow: '0 20px 45px rgba(0,0,0,0.28)', color: THEME.slate900, fontFamily: 'inherit',
     });
@@ -9188,7 +13457,11 @@
   // (D-109). No permission gate beyond app access (D-107). A patient switch
   // force-closes it through the shared registry (D-43), clearing any pending
   // search, so the next open is an empty form.
-  function openMrfRateSearchModal() {
+  // opts.code / opts.codeType: set only by a claim line's "Look up rate"
+  // (C-12; D-110 as amended 2026-12-04). Opened from its own card, the form
+  // stays empty (D-110).
+  function openMrfRateSearchModal(opts) {
+    opts = opts || {};
     if (!currentPatient) return;
     var p = currentPatient;
     var prevFocus = document.activeElement;
@@ -9210,7 +13483,7 @@
     dialog.setAttribute('aria-label', MRF_TEXT.title);
     css(dialog, {
       // Step 11: cap at the athena embed iframe width (~600px).
-      background: '#ffffff', borderRadius: '12px', width: '100%', maxWidth: '600px',
+      background: '#ffffff', borderRadius: '12px', width: '100%', maxWidth: 'min(760px, 100%)',
       maxHeight: '90vh', display: 'flex', flexDirection: 'column',
       boxShadow: '0 20px 45px rgba(0,0,0,0.28)', color: THEME.slate900, fontFamily: 'inherit',
     });
@@ -9360,6 +13633,8 @@
       code.type = 'text'; code.id = 'rate-search-code';
       code.setAttribute('data-testid', 'rate-search-code');
       code.placeholder = 'e.g. 99213';
+      if (opts.code) code.value = String(opts.code);
+      if (opts.codeType) codeType.value = opts.codeType;
       var identType = makeSelect('rate-search-identifier-type', ['NPI', 'TIN']);
       var ident = styleControl(document.createElement('input'));
       ident.type = 'text'; ident.id = 'rate-search-identifier';
@@ -9619,219 +13894,819 @@
   }
 
   // ===========================================================================
-  // Claim Validation (Step 24D1 — dataset + card face + claims list)
+  // Claim Validation card — M7 Claims (PM-73: 7a–7e; C-12 rev 10) plus C-32
+  // "Check claim" built ahead of M8 (D-331). Rebuilt 2026-12-04 from
+  // docs/HANDOFF-M7-claims-rebuild-2026-12-04.md after PR #111 reverted the
+  // first M7 build.
   // ---------------------------------------------------------------------------
-  // Single-patient slice of Clearline's multi-patient Claim Validation worklist:
-  // the card loads ONLY the loaded athena patient's claims (no patient column,
-  // no cross-patient search, no batch upload — deliberately dropped, consistent
-  // with the GFE/Member Eligibility precedent). The patient payload has no
-  // claims key, so the dataset is a client-side mock constant here. STRICT
-  // Step-16 patient scoping: frozen seed -> mutable working copy -> re-seed in
-  // the different-patient branch of onPatientContextChanged. Claims carry
-  // per-CPT `lines` (code/description/billed — 24D2 upgrade of D1's bare
-  // cptCodes; line billed amounts sum to the claim charge) for the detail
-  // view's CPT-vs-MRF section, and each finding carries a `detail` string
-  // (24D2) explaining the check. D3's async Re-check will mutate the working
-  // copy (renders are idempotent so tiles/rows/key-status follow the data).
-  // Payers are the PATIENT'S actual plans (BCBS BlueChoice PPO primary / Aetna
-  // Choice POS II secondary) — not the reference screenshot's demo payers.
-  // All mock; all styling via css() (CSSOM) so the embed CSP is respected.
+  // The card keeps today's title, row layout and look (D-329); its rows show
+  // athena's data (claim number, date of service, department, total billed,
+  // the primary insurance status, coloured by meaning, D-330). The freshness
+  // line, loading/waiting/error states and timing come from the appointments
+  // card and its Change insurance order flow (D-329, CIO_TIMING). The claim
+  // detail shows athena's data (7b) and, below it, C-32's check with stored
+  // findings; the card's summary line counts claims by their latest check.
+  //
+  // Mock only — nothing calls Orion, athena or FrontRunner:
+  //   - CLAIMS_ATHENA_SEED is everything athena holds for the patient. Orion's
+  //     side of C-12 is claimsServerFilter(): open only (D-171), the claim's own
+  //     department in the client's list (D-198) with first-sighting lookups for
+  //     departments new to athena (D-247, D-257, D-278), and the window (D-170).
+  //   - claimsStartRead() is the read lifecycle (D-174, D-175, D-176, D-188,
+  //     D-223); a response for a previous patient is discarded.
+  //   - claimsRunCheck() is C-32's check: live re-read first (C9), 30 s, no
+  //     automatic retry, results stored per patient (C4), never shown to
+  //     another patient.
+  //   - ?claims=<mode> forces each state for demos.
+  // Strict Step-16 scoping: frozen seeds -> working copies, re-seeded with a
+  // fresh read state in the different-patient branch of onPatientContextChanged.
+  // Synthetic data only. All styling via css() (CSSOM).
   // ===========================================================================
-  var CLAIM_VALIDATION_SEED = Object.freeze([
+
+  // --- Settings. The still-loading point, the 20 s cutoff and the usage-limit
+  // wait are the appointments flow's own (CIO_TIMING, D-329); only the
+  // claims-specific values live here. ------------------------------------------
+  var CLAIMS_SETTINGS = {
+    attemptTimeoutMs: 10000,          // D-176: one attempt
+    stillLoadingAtMs: CIO_TIMING.stillLoadingMs, // D-176 / D-179 (shared)
+    totalTimeoutMs: CIO_TIMING.cutoffMs,         // D-176 (shared 20 s)
+    mockUsageWaitMs: CIO_TIMING.usageWaitMs,     // the demo's short usage wait (shared)
+    usageWaitMaxSec: 60,              // D-223: wait out a usage limit only up to this
+    reuseWithinMs: 5 * 60 * 1000,     // D-174
+    defaultWindowMonths: 6,           // D-170 (amended 2026-12-01)
+    maxWindowMonths: 12,              // D-170
+    readMs: CIO_TIMING.readMs,        // the mock round trip (shared)
+    checkTimeoutMs: 30000,            // C-32 C8: the check itself, no automatic retry
+    checkMs: 1200,                    // the mock check round trip
+  };
+
+  // Every user-facing string (C-12, C-32, 7a–7e, D-325).
+  var CLAIMS_COPY = {
+    title: 'Claim Validation',
+    sub: 'Open claims in NextGen',
+    loading: 'Loading claims from NextGen…',
+    stillLoading: 'Still loading from NextGen…',
+    waiting: 'Waiting for NextGen — retrying',
+    error: 'Claims couldn’t be loaded',
+    empty: 'No open claims in NextGen for this patient',
+    refresh: 'Refresh from NextGen',
+    widen: 'Last 12 months',
+    notSetUp: 'Claims aren’t set up for this practice yet',
+    bannerTitle: 'Claims isn’t active for this client',
+    bannerBody: 'A client admin can turn on the Claims module in FrontRunner.',
+    notAvailable: 'Claims aren’t available yet',
+    unmatched: 'This patient isn’t in FrontRunner yet — no checks can run.',
+    noRole: 'Your role doesn’t allow this — ask your practice administrator.',
+    unavailable: 'This claim is closed in NextGen or isn’t available for your client',
+    notLoaded: 'Not loaded yet',
+    // C-32
+    notChecked: 'Not checked yet.',
+    checkClaim: 'Check claim',
+    checkAgain: 'Check again',
+    checking: 'Checking claim…',
+    stillChecking: 'Still checking…',
+    checkUnavailable: 'Claim checking is unavailable — retry',
+    checkNotInPlan: 'Claim checking isn’t part of your FrontRunner plan',
+    checkLimit: 'Your practice has reached its claim check limit. Contact your FrontRunner administrator.',
+    checkNoRole: 'You don’t have access to claim checking',
+    checkRereadFails: 'Claims couldn’t be loaded — nothing was checked. Retry',
+    checkGone: 'This claim isn’t available for your client',
+    checkIcd9: 'Claims with ICD-9 codes can’t be checked',
+    usedIdentity: 'Checked using FrontRunner’s billing NPI and primary policy',
+    usedNoUnits: 'Checked without units; unit findings may not apply',
+    changedSince: 'This claim changed in NextGen after it was checked. Check again for current findings.',
+    lookUpRate: 'Look up rate',
+  };
+
+  // DEMO-ONLY trigger: ?claims=<mode> (like ?mrf= and ?cio=). Unknown values
+  // are ignored; no switch = the happy path, 6-month window.
+  var CLAIMS_DEMO_MODES = [
+    'slow', 'retry-ok', 'timeout', 'partial', 'refresh-fails',
+    'usage-wait', 'usage-again', 'usage-long', 'empty', 'coverage-fails',
+    'not-set-up', 'not-in-plan', 'not-available', 'unmatched', 'no-role',
+    'window-3', 'dept-lookup-fails',
+    'check-unavailable', 'check-not-in-plan', 'check-no-role', 'check-limit',
+    'check-reread-fails', 'check-skipped',
+  ];
+  function claimsDemoMode() {
+    try {
+      var m = new URLSearchParams(window.location.search).get('claims');
+      return CLAIMS_DEMO_MODES.indexOf(m) !== -1 ? m : null;
+    } catch (e) {
+      return null;
+    }
+  }
+  function claimsClientDefaultWindow() {
+    return claimsDemoMode() === 'window-3' ? 3 : CLAIMS_SETTINGS.defaultWindowMonths;
+  }
+
+  // --- Practice structure (C-33), as Orion would hold it ----------------------
+  // The client's departments, and the provider group of each department athena
+  // may show on a claim. Departments 103, 109 and 110 are new to athena since
+  // the last import: first seen on a claim, they are looked up (D-247).
+  var CLAIMS_CLIENT_DEPARTMENTS_SEED = Object.freeze(['101', '102']);
+  var CLAIMS_DEPARTMENT_NAMES = Object.freeze({
+    101: 'Internal Medicine', 102: 'Endocrinology',
+    103: 'Internal Medicine — Round Rock',
+    301: 'Riverside Orthopedics',
+    109: 'Westlake Pediatrics', 110: 'Cedar Park Urgent Care',
+  });
+  // The first-sighting lookup's answer per new department (D-247, D-278):
+  // 'client' = this client owns its provider group (added; claim shows);
+  // 'other' = another client owns it; 'held' = the group is held.
+  var CLAIMS_NEW_DEPARTMENT_GROUP = Object.freeze({ 103: 'client', 109: 'other', 110: 'held' });
+  // Departments known to belong elsewhere (not new): never shown.
+  var CLAIMS_OTHER_CLIENT_DEPARTMENTS = Object.freeze(['301']);
+
+  // --- Dates ------------------------------------------------------------------
+  function claimsPad(n) { return (n < 10 ? '0' : '') + n; }
+  function claimsIso(d) { return d.getFullYear() + '-' + claimsPad(d.getMonth() + 1) + '-' + claimsPad(d.getDate()); }
+  // YYYY-MM-DD `months` (+ `days`) before `today`, clamped to the month's end.
+  function claimsDateBefore(today, months, days) {
+    var p = String(today).split('-');
+    var y = Number(p[0]), m = Number(p[1]) - (months || 0), d = Number(p[2]);
+    while (m < 1) { m += 12; y -= 1; }
+    var dim = new Date(y, m, 0).getDate();
+    if (d > dim) d = dim;
+    var dt = new Date(y, m - 1, d);
+    if (days) dt.setDate(dt.getDate() - days);
+    return claimsIso(dt);
+  }
+  // The Appointments card's stamp, from a read time (D-329).
+  function claimsFetchedStamp(ms) {
+    var d = new Date(ms);
+    return 'Live from NextGen · fetched ' + fmtRunDate(claimsIso(d)) + ' ' + fmtFetchedTime(d);
+  }
+  function claimsWhen(ms) {
+    var d = new Date(ms);
+    return fmtRunDate(claimsIso(d)) + ' ' + fmtFetchedTime(d);
+  }
+
+  // --- The patient's coverage read (C-04), for coverage names (D-225) --------
+  // The insurance mock carries no policy IDs, so this maps each policy (by
+  // member ID) to the athena patientinsuranceid the claims below bill. A claim
+  // billed to a policy not in the patient's active coverage (39877, an expired
+  // plan) gets no name: "—".
+  var CLAIMS_POLICY_ID_BY_MEMBER = Object.freeze({ XJT884512903: 41001, W2049913: 41002 });
+  function claimsCoverageRead(p) {
+    if (claimsDemoMode() === 'coverage-fails') return null;
+    var out = {};
+    var ins = (p && p.insurance) || {};
+    ['primary', 'secondary'].forEach(function (rank) {
+      var pl = ins[rank];
+      if (!pl || !mrfPlanIsActive(pl)) return;
+      var id = CLAIMS_POLICY_ID_BY_MEMBER[pl.memberId];
+      if (id) out[String(id)] = pl.planName || pl.payer;
+    });
+    return out;
+  }
+
+  // --- athena's claims for the launched patient (GET /claims shape, C-12) ---
+  // `procedureCode` keeps athena's comma-separated code-and-modifiers form. A
+  // payer with policyId 0 is absent even though athena says CLOSED for it.
+  // `dos` and `changed` are { monthsAgo, daysAgo } or a fixed date, resolved
+  // against today so the window cases stay true. `open` is athena's own
+  // open-claims rule (D-171).
+  var CLAIMS_ATHENA_SEED = Object.freeze([
     {
-      id: 'AH-CLM-100203', payer: 'Blue Cross Blue Shield of Texas', plan: 'BlueChoice PPO',
-      status: 'Held for review', eligibility: 'Eligible', readiness: 'Needs attention',
-      findings: [
-        { severity: 'blocking', label: '99213 \u2194 90471 (PTP conflict)',
-          detail: 'CPT 99213 and 90471 form an NCCI procedure-to-procedure pair; modifier 25 may be required on the E/M.' },
-        { severity: 'blocking', label: 'Modifier 25 required on 99213',
-          detail: 'An office E/M visit billed with a same-day immunization administration requires modifier 25 on the E/M line to indicate a significant, separately identifiable service.' },
-        { severity: 'advisory', label: 'Dx E11.9 \u2014 higher-specificity code available',
-          detail: 'E11.9 (Type 2 diabetes without complications) is unspecified; documentation may support a higher-specificity diabetes code.' },
+      // 7b's worked example; linked to APT-61770 (7d).
+      claimId: '900001', appointmentId: 'APT-61770', departmentId: '102', dos: { daysAgo: 20 }, changed: { daysAgo: 12 },
+      billingProviderId: '24', renderingProviderId: '24', schedulingProviderId: '31',
+      totalBilled: 150.00, open: true,
+      patientPayer: { status: 'CLOSED' },
+      primaryPayer: { status: 'HOLD', policyId: 41001 },
+      secondaryPayer: { status: 'CLOSED', policyId: 0 },
+      procedures: [
+        { procedureCode: '99213,25', description: 'Office visit, est. patient – low complexity', billed: 150.00, allowed: 95.00, low: 80.00, high: 110.00 },
       ],
-      risk: { level: 'High', score: 82 }, charge: 385.00,
-      serviceDate: '2026-06-03',
-      lines: [
-        { cpt: '99213', description: 'Office visit, est. patient \u2013 low complexity', billed: 165.00 },
-        { cpt: '90471', description: 'Immunization administration, single vaccine', billed: 45.00 },
-        { cpt: '90715', description: 'Tdap vaccine, 7 years or older', billed: 175.00 },
+      diagnoses: [
+        { code: 'R51.9', codeSet: 'ICD10', description: 'Headache, unspecified', removed: false },
+        { code: 'G44.209', codeSet: 'ICD10', description: 'Tension-type headache, unspecified, not intractable', removed: true },
       ],
     },
     {
-      id: 'AH-CLM-100198', payer: 'Blue Cross Blue Shield of Texas', plan: 'BlueChoice PPO',
-      status: 'Ready to submit', eligibility: 'Eligible', readiness: 'Clean',
-      findings: [],
-      risk: { level: 'Low', score: 12 }, charge: 155.00,
-      serviceDate: '2026-05-21',
-      lines: [
-        { cpt: '99214', description: 'Office visit, est. patient \u2013 mod. complexity', billed: 155.00 },
+      // Closed claim on the same appointment: never listed; from the
+      // appointment it shows the combined message (D-171, D-227).
+      claimId: '900008', appointmentId: 'APT-61770', departmentId: '102', dos: { daysAgo: 20 }, changed: { daysAgo: 15 },
+      billingProviderId: '24', renderingProviderId: '24', schedulingProviderId: '31',
+      totalBilled: 12.00, open: false,
+      patientPayer: { status: 'CLOSED' },
+      primaryPayer: { status: 'CLOSED', policyId: 41001 },
+      secondaryPayer: { status: 'CLOSED', policyId: 0 },
+      procedures: [{ procedureCode: '36415', description: 'Routine venipuncture', billed: 12.00, allowed: 9.00, low: 8.00, high: 11.00 }],
+      diagnoses: [{ code: 'R51.9', codeSet: 'ICD10', description: 'Headache, unspecified', removed: false }],
+    },
+    {
+      // Modifiers 25 and 59 on one line; a line with no expected amount;
+      // primary and secondary coverage billed.
+      claimId: '900002', appointmentId: null, departmentId: '102', dos: { daysAgo: 34 }, changed: { daysAgo: 30 },
+      billingProviderId: '27', renderingProviderId: '27', schedulingProviderId: '31',
+      totalBilled: 248.00, open: true,
+      patientPayer: { status: 'CLOSED' },
+      primaryPayer: { status: 'ATHENAHOLD', policyId: 41001 },
+      secondaryPayer: { status: 'HOLD', policyId: 41002 },
+      procedures: [
+        { procedureCode: '99214,25,59', description: 'Office visit, est. patient – mod. complexity', billed: 210.00, allowed: 140.00, low: 120.00, high: 165.00 },
+        { procedureCode: '83036', description: 'Hemoglobin A1c', billed: 38.00, allowed: null, low: null, high: null },
+      ],
+      diagnoses: [
+        { code: 'E11.9', codeSet: 'ICD10', description: 'Type 2 diabetes mellitus without complications', removed: false },
+        { code: 'Z79.4', codeSet: 'ICD10', description: 'Long term (current) use of insulin', removed: false },
       ],
     },
     {
-      id: 'AH-CLM-100187', payer: 'Blue Cross Blue Shield of Texas', plan: 'BlueChoice PPO',
-      status: 'Ready to submit', eligibility: 'Eligible', readiness: 'Clean',
-      findings: [
-        { severity: 'info', label: 'Lab panel frequency window verified',
-          detail: 'Plan limits this panel to one per 90 days; the prior CBC on file falls outside the window for this service date.' },
-      ],
-      risk: { level: 'Low', score: 8 }, charge: 22.00,
-      serviceDate: '2026-05-21',
-      lines: [
-        { cpt: '85025', description: 'Complete CBC with differential', billed: 22.00 },
+      // Insurance has closed it; only the patient still owes. Its stored check
+      // predates its last athena change, so it starts as "Check again".
+      claimId: '900003', appointmentId: null, departmentId: '101', dos: { daysAgo: 75 }, changed: { daysAgo: 9 },
+      billingProviderId: '24', renderingProviderId: '24', schedulingProviderId: '24',
+      totalBilled: 168.00, open: true,
+      patientPayer: { status: 'ATHENAHOLD' },
+      primaryPayer: { status: 'CLOSED', policyId: 41001 },
+      secondaryPayer: { status: 'CLOSED', policyId: 0 },
+      procedures: [{ procedureCode: '99396', description: 'Preventive visit, est. patient 40–64', billed: 168.00, allowed: 168.00, low: 150.00, high: 180.00 }],
+      diagnoses: [{ code: 'Z00.00', codeSet: 'ICD10', description: 'Encounter for general adult medical examination without abnormal findings', removed: false }],
+    },
+    {
+      // Billed to a cancelled policy ("—"), a primary status FrontRunner
+      // doesn't recognise, and an ICD-9 diagnosis (can't be checked).
+      claimId: '900009', appointmentId: null, departmentId: '102', dos: { daysAgo: 110 }, changed: { daysAgo: 100 },
+      billingProviderId: '27', renderingProviderId: '27', schedulingProviderId: '27',
+      totalBilled: 87.00, open: true,
+      patientPayer: { status: 'CLOSED' },
+      primaryPayer: { status: 'PAYERREVIEW', policyId: 39877 },
+      secondaryPayer: { status: 'CLOSED', policyId: 0 },
+      procedures: [{ procedureCode: '90834', description: 'Psychotherapy, 45 minutes', billed: 87.00, allowed: 80.00, low: 72.00, high: 90.00 }],
+      diagnoses: [
+        { code: 'F41.1', codeSet: 'ICD10', description: 'Generalized anxiety disorder', removed: false },
+        { code: '300.02', codeSet: 'ICD9', description: 'Generalized anxiety disorder', removed: false },
       ],
     },
     {
-      id: 'AH-CLM-100164', payer: 'Aetna', plan: 'Aetna Choice POS II',
-      status: 'Held for review', eligibility: 'No check', readiness: 'Check error',
-      findings: [
-        { severity: 'advisory', label: 'Secondary COB order unconfirmed',
-          detail: 'Aetna is on file as the secondary plan; the coordination-of-benefits order has not been confirmed with the payer for this plan year.' },
-        { severity: 'advisory', label: 'POS 02 vs modifier 95 telehealth mismatch',
-          detail: 'The line is coded POS 02 (telehealth) but modifier 95 is missing; this payer requires both on synchronous telehealth psychotherapy.' },
-      ],
-      risk: { level: 'Medium', score: 54 }, charge: 87.00,
-      serviceDate: '2026-04-17',
-      lines: [
-        { cpt: '90834', description: 'Psychotherapy, 45 minutes', billed: 87.00 },
-      ],
+      // A department new to athena whose group this client owns: looked up,
+      // added to the client, and shown (D-247, D-278).
+      claimId: '900011', appointmentId: null, departmentId: '103', dos: { daysAgo: 8 }, changed: { daysAgo: 6 },
+      billingProviderId: '35', renderingProviderId: '35', schedulingProviderId: '31',
+      totalBilled: 95.00, open: true,
+      patientPayer: { status: 'CLOSED' },
+      primaryPayer: { status: 'DROP', policyId: 41001 },
+      secondaryPayer: { status: 'CLOSED', policyId: 0 },
+      procedures: [{ procedureCode: '99212', description: 'Office visit, est. patient – straightforward', billed: 95.00, allowed: 70.00, low: 60.00, high: 80.00 }],
+      diagnoses: [{ code: 'J06.9', codeSet: 'ICD10', description: 'Acute upper respiratory infection, unspecified', removed: false }],
     },
     {
-      id: 'AH-CLM-100142', payer: 'Aetna', plan: 'Aetna Choice POS II',
-      status: 'Reviewed & overridden', eligibility: 'Eligible', readiness: 'Clean',
-      findings: [
-        { severity: 'info', label: 'Preventive frequency override documented',
-          detail: 'Payer frequency edit overridden per documented approval; the annual preventive visit is allowed after the plan-year rollover.' },
-      ],
-      risk: { level: 'Low', score: 15 }, charge: 168.00,
-      serviceDate: '2026-03-30',
-      lines: [
-        { cpt: '99396', description: 'Preventive visit, est. patient 40\u201364', billed: 168.00 },
-      ],
+      // 9 months old: only after "Last 12 months" (7e).
+      claimId: '900004', appointmentId: null, departmentId: '102', dos: { monthsAgo: 9 }, changed: { monthsAgo: 8 },
+      billingProviderId: '27', renderingProviderId: '27', schedulingProviderId: '31',
+      totalBilled: 155.00, open: true,
+      patientPayer: { status: 'DROP' },
+      primaryPayer: { status: 'DROP', policyId: 41001 },
+      secondaryPayer: { status: 'CLOSED', policyId: 0 },
+      procedures: [{ procedureCode: '99214', description: 'Office visit, est. patient – mod. complexity', billed: 155.00, allowed: 118.00, low: 100.00, high: 130.00 }],
+      diagnoses: [{ code: 'E11.65', codeSet: 'ICD10', description: 'Type 2 diabetes mellitus with hyperglycemia', removed: false }],
+    },
+    {
+      // Linked to APT-71022 (03/01/2026): outside the 6-month default, so
+      // from the appointment it shows the combined message until widened.
+      claimId: '900010', appointmentId: 'APT-71022', departmentId: '101', dos: '2026-03-01', changed: '2026-03-12',
+      billingProviderId: '24', renderingProviderId: '24', schedulingProviderId: '31',
+      totalBilled: 165.00, open: true,
+      patientPayer: { status: 'CLOSED' },
+      primaryPayer: { status: 'HOLD', policyId: 41001 },
+      secondaryPayer: { status: 'CLOSED', policyId: 41002 },
+      procedures: [{ procedureCode: '99213', description: 'Office visit, est. patient – low complexity', billed: 165.00, allowed: 118.00, low: 95.00, high: 130.00 }],
+      diagnoses: [{ code: 'I10', codeSet: 'ICD10', description: 'Essential (primary) hypertension', removed: false }],
+    },
+    {
+      // 13 months old: outside even the widest window.
+      claimId: '900005', appointmentId: null, departmentId: '101', dos: { monthsAgo: 13 }, changed: { monthsAgo: 12 },
+      billingProviderId: '24', renderingProviderId: '24', schedulingProviderId: '24',
+      totalBilled: 95.00, open: true,
+      patientPayer: { status: 'DROP' },
+      primaryPayer: { status: 'CLOSED', policyId: 41001 },
+      secondaryPayer: { status: 'CLOSED', policyId: 0 },
+      procedures: [{ procedureCode: '99212', description: 'Office visit, est. patient – straightforward', billed: 95.00, allowed: 70.00, low: 60.00, high: 80.00 }],
+      diagnoses: [{ code: 'J06.9', codeSet: 'ICD10', description: 'Acute upper respiratory infection, unspecified', removed: false }],
+    },
+    {
+      // Known department in another client's group: never shown.
+      claimId: '900006', appointmentId: null, departmentId: '301', dos: { daysAgo: 30 }, changed: { daysAgo: 25 },
+      billingProviderId: '58', renderingProviderId: '58', schedulingProviderId: '58',
+      totalBilled: 320.00, open: true,
+      patientPayer: { status: 'CLOSED' },
+      primaryPayer: { status: 'HOLD', policyId: 41001 },
+      secondaryPayer: { status: 'CLOSED', policyId: 0 },
+      procedures: [{ procedureCode: '73562', description: 'X-ray exam of knee, 3 views', billed: 320.00, allowed: 210.00, low: 180.00, high: 240.00 }],
+      diagnoses: [{ code: 'M25.561', codeSet: 'ICD10', description: 'Pain in right knee', removed: false }],
+    },
+    {
+      // New to athena; another client owns its group: never shown.
+      claimId: '900007', appointmentId: null, departmentId: '109', dos: { daysAgo: 12 }, changed: { daysAgo: 10 },
+      billingProviderId: '61', renderingProviderId: '61', schedulingProviderId: '61',
+      totalBilled: 140.00, open: true,
+      patientPayer: { status: 'CLOSED' },
+      primaryPayer: { status: 'HOLD', policyId: 41001 },
+      secondaryPayer: { status: 'CLOSED', policyId: 0 },
+      procedures: [{ procedureCode: '99213', description: 'Office visit, est. patient – low complexity', billed: 140.00, allowed: 95.00, low: 80.00, high: 110.00 }],
+      diagnoses: [{ code: 'J02.9', codeSet: 'ICD10', description: 'Acute pharyngitis, unspecified', removed: false }],
+    },
+    {
+      // New to athena; its group is held: never shown.
+      claimId: '900012', appointmentId: null, departmentId: '110', dos: { daysAgo: 16 }, changed: { daysAgo: 14 },
+      billingProviderId: '64', renderingProviderId: '64', schedulingProviderId: '64',
+      totalBilled: 210.00, open: true,
+      patientPayer: { status: 'CLOSED' },
+      primaryPayer: { status: 'HOLD', policyId: 41001 },
+      secondaryPayer: { status: 'CLOSED', policyId: 0 },
+      procedures: [{ procedureCode: '99203', description: 'Office visit, new patient – low complexity', billed: 210.00, allowed: 150.00, low: 130.00, high: 170.00 }],
+      diagnoses: [{ code: 'S93.401A', codeSet: 'ICD10', description: 'Sprain of unspecified ligament of right ankle, initial encounter', removed: false }],
     },
   ]);
 
+  function claimsResolveDate(today, v) {
+    if (typeof v === 'string') return v;
+    return claimsDateBefore(today, v.monthsAgo || 0, v.daysAgo || 0);
+  }
+  // Working copy: dates resolved against today.
   function claimsFromSeed() {
-    // Deep copy — findings/risk are nested and D3 will mutate the working rows.
-    return JSON.parse(JSON.stringify(CLAIM_VALIDATION_SEED));
-  }
-  var CLAIMS = claimsFromSeed();
-
-  // Single source of truth for every derived surface (tiles, dot tip, collapsed
-  // key-status). "Needs attention" counts non-clean readiness (Needs attention /
-  // Check error); pass rate = share of claims with NO blocking findings.
-  function claimStats() {
-    var total = CLAIMS.length;
-    var ready = 0, held = 0, needsAttention = 0, passing = 0;
-    CLAIMS.forEach(function (c) {
-      if (c.status === 'Ready to submit') ready += 1;
-      if (c.status === 'Held for review') held += 1;
-      if (c.readiness === 'Needs attention' || c.readiness === 'Check error') needsAttention += 1;
-      var blocked = (c.findings || []).some(function (f) { return f.severity === 'blocking'; });
-      if (!blocked) passing += 1;
+    var today = rtvToday();
+    return JSON.parse(JSON.stringify(CLAIMS_ATHENA_SEED)).map(function (c) {
+      c.serviceDate = claimsResolveDate(today, c.dos);
+      c.lastModified = claimsResolveDate(today, c.changed) + 'T15:00:00';
+      delete c.dos; delete c.changed;
+      c.departmentName = CLAIMS_DEPARTMENT_NAMES[c.departmentId] || null;
+      return c;
     });
+  }
+  var CLAIMS_ATHENA = claimsFromSeed();
+  var CLAIMS_CLIENT_DEPARTMENTS = CLAIMS_CLIENT_DEPARTMENTS_SEED.slice();
+  // Departments the first-sighting lookup added to the client this session
+  // (C-33's import history, in the mock).
+  var CLAIMS_DEPARTMENTS_ADDED = [];
+
+  // Orion's side of C-12. Returns { ok: true, claims } or { ok: false,
+  // reason: 'dept-lookup' } when a first-sighting lookup fails (D-257).
+  function claimsServerFilter(all, windowMonths) {
+    var today = rtvToday();
+    var start = claimsDateBefore(today, windowMonths, 0);
+    var inWindow = all.filter(function (c) {
+      return c.open && c.serviceDate >= start && c.serviceDate <= today;
+    });
+    // First sightings: departments neither on the client's list nor known
+    // to belong elsewhere are looked up (D-247).
+    var unknown = {};
+    inWindow.forEach(function (c) {
+      if (CLAIMS_CLIENT_DEPARTMENTS.indexOf(c.departmentId) === -1 &&
+          CLAIMS_OTHER_CLIENT_DEPARTMENTS.indexOf(c.departmentId) === -1 &&
+          CLAIMS_NEW_DEPARTMENT_GROUP[c.departmentId]) unknown[c.departmentId] = true;
+    });
+    var unknownIds = Object.keys(unknown);
+    if (unknownIds.length && claimsDemoMode() === 'dept-lookup-fails') return { ok: false, reason: 'dept-lookup' };
+    unknownIds.forEach(function (id) {
+      if (CLAIMS_NEW_DEPARTMENT_GROUP[id] === 'client') {
+        CLAIMS_CLIENT_DEPARTMENTS.push(id);
+        CLAIMS_DEPARTMENTS_ADDED.push(id);
+      }
+    });
+    var claims = inWindow.filter(function (c) {
+      return CLAIMS_CLIENT_DEPARTMENTS.indexOf(c.departmentId) !== -1;
+    }).map(function (c) {
+      var out = JSON.parse(JSON.stringify(c));
+      out.diagnoses = (out.diagnoses || []).filter(function (d) { return !d.removed; });
+      return out;
+    }).sort(function (a, b) {
+      if (a.serviceDate !== b.serviceDate) return a.serviceDate < b.serviceDate ? 1 : -1;
+      return a.claimId < b.claimId ? 1 : -1;
+    });
+    return { ok: true, claims: claims };
+  }
+
+  // athena's procedurecode "99214,25,59" -> { code: '99214', modifiers: ['25','59'] }.
+  function claimsSplitProcedureCode(raw) {
+    var parts = String(raw || '').split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+    return { code: parts[0] || '', modifiers: parts.slice(1) };
+  }
+  // A payer is present when it has a policy (athena reports a missing payer as
+  // policy ID 0 with status CLOSED). The patient payer has no policy ID.
+  function claimsPayerPresent(payer, isPatient) {
+    if (!payer || payer.status == null || payer.status === '') return false;
+    if (isPatient) return true;
+    return Number(payer.policyId) !== 0;
+  }
+
+  // --- Read state (per patient, per launch) ----------------------------------
+  function claimsFreshState() {
     return {
-      total: total, ready: ready, held: held, needsAttention: needsAttention,
-      passRate: total ? Math.round((passing / total) * 100) : 0,
+      windowMonths: claimsClientDefaultWindow(),
+      inFlight: null,   // { phase: 'loading' | 'still' | 'waiting' }
+      result: null,     // { ok: true, claims, readAt, windowMonths } | { ok: false, reason }
+      readCount: 0,
     };
   }
+  var claimsState = claimsFreshState();
+  // Other surfaces that render from the read (an open appointment detail's
+  // Claims row, an open claim detail's check section).
+  var claimsListeners = [];
 
-  // Shared one-liner for the collapsed key-status AND the status-dot tip, so
-  // they can never disagree.
-  function claimsSummaryLine() {
-    var s = claimStats();
-    if (!s.total) return 'No claims on file';
-    if (s.held) return s.total + ' claims \u00B7 ' + s.held + ' held for review';
-    if (s.needsAttention) {
-      return s.total + ' claims \u00B7 ' + s.needsAttention +
-        (s.needsAttention === 1 ? ' needs attention' : ' need attention');
+  // C-32: stored checks, per patient (never reset by a patient switch, so a
+  // check that finishes after a switch is kept for its own patient, C4).
+  var CLAIM_CHECKS = {};
+  function claimsPatientKey() {
+    return String((currentAthenaContext && currentAthenaContext.patientId) || (currentPatient && currentPatient.mrn) || 'unknown');
+  }
+  function claimChecksFor(key) {
+    if (!CLAIM_CHECKS[key]) {
+      CLAIM_CHECKS[key] = { stored: {}, running: {} };
+      // 900003's stored check predates its last athena change (C4, D-202).
+      var c3 = null;
+      CLAIMS_ATHENA.forEach(function (c) { if (c.claimId === '900003') c3 = c; });
+      if (c3) {
+        var t = new Date(c3.lastModified).getTime() - 5 * 86400000;
+        CLAIM_CHECKS[key].stored['900003'] = claimCheckOutcome('900003', t);
+      }
     }
-    return 'All ' + s.total + ' claims ready';
+    return CLAIM_CHECKS[key];
   }
 
-  // Status-dot entry (color + tip) — data-driven, computed at wire time so a
-  // re-rendered card always reflects the CURRENT working claims.
-  function claimsDotStatus(green, amber) {
-    var s = claimStats();
-    return {
-      color: (s.held || s.needsAttention) ? amber : green,
-      tip: claimsSummaryLine(),
-    };
+  function claimsGate() {
+    var m = claimsDemoMode();
+    if (m === 'not-in-plan') return { key: 'not-in-plan', banner: true };
+    if (m === 'no-role') return { key: 'no-role', message: CLAIMS_COPY.noRole };
+    if (m === 'not-available') return { key: 'not-available', message: CLAIMS_COPY.notAvailable };
+    if (m === 'unmatched') return { key: 'unmatched', message: CLAIMS_COPY.unmatched };
+    if (m === 'not-set-up') return { key: 'not-set-up', message: CLAIMS_COPY.notSetUp };
+    return null;
   }
+  function claimsGateText(g) { return g.banner ? CLAIMS_COPY.bannerTitle : g.message; }
 
-  var CLAIM_RISK_COLORS = { High: '#dc2626', Medium: '#d97706', Low: '#16a34a' };
-
-  // 24D2: severity ordering + tones shared by the card's summary chips AND the
-  // detail modal's finding rows (single source — blocking red, advisory amber,
-  // info the soft blue of the "overridden" badge family).
-  var CLAIM_FINDING_ORDER = { blocking: 0, advisory: 1, info: 2 };
-  var CLAIM_FINDING_TONES = {
-    blocking: { bg: 'hsl(0 86% 96%)', fg: '#b91c1c', border: 'hsl(0 84% 88%)' },
-    advisory: { bg: 'hsl(48 96% 89%)', fg: 'hsl(26 90% 37%)', border: 'hsl(48 97% 77%)' },
-    info: { bg: 'hsl(214 95% 96%)', fg: 'hsl(226 71% 40%)', border: 'hsl(213 97% 87%)' },
-  };
-
-  // MRF rate row for a claim CPT — the claim's OWN payer+plan only (the honest
-  // contract lookup; no cross-plan fallback). Null = no contracted rate on file.
-  function claimMrfRate(claim, cpt) {
-    for (var i = 0; i < MRF_RATES.length; i++) {
-      var r = MRF_RATES[i];
-      if (r.cpt === cpt && r.payer === claim.payer && r.plan === claim.plan) return r;
-    }
+  function claimsReusable(s) {
+    return !!(s.result && s.result.ok && s.result.windowMonths === s.windowMonths &&
+      Date.now() - s.result.readAt < CLAIMS_SETTINGS.reuseWithinMs);
+  }
+  function claimsInScopeList() {
+    var r = claimsState.result;
+    return r && r.ok ? r.claims : null;
+  }
+  function claimsFindInScope(claimId) {
+    var list = claimsInScopeList() || [];
+    for (var i = 0; i < list.length; i++) if (list[i].claimId === String(claimId)) return list[i];
     return null;
   }
 
-  // ---------------------------------------------------------------------------
-  // 24D3: the Re-check rule — deterministic, realistic, idempotent. Re-validation
-  // CLEARS advisory/info findings; BLOCKING findings PERSIST (coding errors need
-  // real correction in the billing system, which the embed can't perform — same
-  // honesty principle as eligibility staying failed until discovery). Status /
-  // readiness / risk follow the result:
-  //   - no blocking left → promote to Ready to submit / Clean / risk Low with
-  //     score = max(10, round(score/2)) — halved ONLY on the promoting run
-  //     (already-Ready claims skip the risk change, so repeats don't drift);
-  //   - blockers remain → stays Held for review / Needs attention; risk level
-  //     unchanged, score reduced by 10 (floor 40) ONLY on a run that actually
-  //     cleared advisories (repeat re-checks clear nothing → no further drift).
-  // 'Reviewed & overridden' is treated like any other claim (its info finding
-  // clears and it promotes to Ready) — no special case; the override note lives
-  // in the finding, which a fresh re-validation legitimately re-resolves.
-  // Always stamps lastChecked (date-only, rtvToday() — the app's per-check
-  // stamp philosophy). Mutates the WORKING COPY row in place; callers re-render.
-  function recheckClaim(claim) {
-    var before = (claim.findings || []).length;
-    claim.findings = (claim.findings || []).filter(function (f) {
-      return f.severity === 'blocking';
-    });
-    var clearedAny = claim.findings.length !== before;
-    if (claim.findings.length) {
-      claim.status = 'Held for review';
-      claim.readiness = 'Needs attention';
-      if (clearedAny) claim.risk.score = Math.max(40, claim.risk.score - 10);
-    } else if (claim.status !== 'Ready to submit') {
-      claim.status = 'Ready to submit';
-      claim.readiness = 'Clean';
-      claim.risk = { level: 'Low', score: Math.max(10, Math.round(claim.risk.score / 2)) };
+  function claimsNotify() {
+    if (currentPatient) {
+      renderClaimValidationCard(currentPatient);
+      wireCollapsibleCards();
     }
-    claim.lastChecked = rtvToday();
+    claimsListeners.slice().forEach(function (fn) { try { fn(); } catch (e) { /* listener gone */ } });
+  }
+
+  // trigger: 'open' (reuse a successful read under 5 minutes, else read),
+  // 'auto' (a re-render of an open card: read only if never read), or
+  // 'refresh' / 'retry' / 'widen' (always read, D-174).
+  function claimsEnsureRead(trigger) {
+    var s = claimsState;
+    if (claimsGate() || s.inFlight) return;
+    if (trigger === 'auto' && (s.result || s.readCount)) return;
+    if ((trigger === 'open' || trigger === 'auto') && claimsReusable(s)) return;
+    claimsStartRead(s);
+  }
+  function claimsOnPanelOpened() {
+    setTimeout(function () { claimsEnsureRead('open'); }, 0);
+  }
+
+  // The simulated Orion -> athena answer for one attempt.
+  function claimsMockAthenaResponse(readNo, tryNo, attemptNo) {
+    var lat = CLAIMS_SETTINGS.readMs;
+    switch (claimsDemoMode()) {
+      case 'slow': return attemptNo === 1 ? { kind: 'ok', delayMs: 6500 } : { kind: 'ok', delayMs: lat };
+      case 'retry-ok': return attemptNo === 1 ? { kind: 'network', delayMs: 500 } : { kind: 'ok', delayMs: lat };
+      case 'timeout': return { kind: 'hang' };
+      case 'partial': return { kind: 'partial', delayMs: lat };
+      case 'refresh-fails': return readNo === 1 ? { kind: 'ok', delayMs: lat } : { kind: 'network', delayMs: 500 };
+      case 'usage-wait': return tryNo === 1 ? { kind: 'usage', retryAfterSec: 2, delayMs: 400 } : { kind: 'ok', delayMs: lat };
+      case 'usage-again': return { kind: 'usage', retryAfterSec: 2, delayMs: 400 };
+      case 'usage-long': return { kind: 'usage', retryAfterSec: 90, delayMs: 400 };
+      case 'empty': return { kind: 'ok', delayMs: lat, empty: true };
+      default: return { kind: 'ok', delayMs: lat };
+    }
+  }
+
+  // One live read: 10 s attempts, 20 s in total with one automatic retry on a
+  // network error or a timed-out attempt; "Still loading" at 5 s; a usage
+  // limit of 60 s or less is waited out once (its own clock), then one more
+  // try with its own 20 s. Anything short of a complete read is a failure,
+  // and a failure never leaves an earlier list on screen.
+  function claimsStartRead(s) {
+    var S = CLAIMS_SETTINGS;
+    var runPatientId = currentAthenaContext && currentAthenaContext.patientId;
+    var read = { phase: 'loading', windowMonths: s.windowMonths };
+    s.inFlight = read;
+    s.result = null;
+    s.readCount += 1;
+    var readNo = s.readCount;
+
+    function live() {
+      if (claimsState !== s || s.inFlight !== read) return false;
+      return !(currentAthenaContext && currentAthenaContext.patientId !== runPatientId);
+    }
+    function later(fn, ms) { setTimeout(function () { if (live()) fn(); }, Math.max(0, ms)); }
+    function finish(result) { s.inFlight = null; s.result = result; claimsNotify(); }
+
+    var tryNo = 0;
+    function runTry() {
+      tryNo += 1;
+      var thisTry = tryNo;
+      var deadline = Date.now() + S.totalTimeoutMs;
+      read.phase = 'loading';
+      claimsNotify();
+      later(function () {
+        if (tryNo === thisTry && read.phase === 'loading') { read.phase = 'still'; claimsNotify(); }
+      }, S.stillLoadingAtMs);
+
+      function attempt(n) {
+        var settled = false;
+        var budget = Math.min(S.attemptTimeoutMs, deadline - Date.now());
+        var resp = claimsMockAthenaResponse(readNo, thisTry, n);
+        later(function () {
+          if (settled) return;
+          settled = true;
+          failedAttempt(n);
+        }, budget);
+        if (resp.kind !== 'hang') {
+          later(function () {
+            if (settled) return;
+            settled = true;
+            handle(resp, n);
+          }, resp.delayMs);
+        }
+      }
+      function failedAttempt(n) {
+        if (n < 2 && deadline - Date.now() > 0) attempt(n + 1);
+        else finish({ ok: false, reason: 'failed' });
+      }
+      function handle(resp, n) {
+        if (resp.kind === 'ok') {
+          if (resp.empty) {
+            finish({ ok: true, claims: [], readAt: Date.now(), windowMonths: read.windowMonths });
+            return;
+          }
+          var r = claimsServerFilter(CLAIMS_ATHENA, read.windowMonths);
+          if (!r.ok) { finish({ ok: false, reason: r.reason }); return; }
+          finish({ ok: true, claims: r.claims, readAt: Date.now(), windowMonths: read.windowMonths });
+        } else if (resp.kind === 'partial') {
+          finish({ ok: false, reason: 'partial' });
+        } else if (resp.kind === 'network') {
+          failedAttempt(n);
+        } else if (resp.kind === 'usage') {
+          if (thisTry === 1 && resp.retryAfterSec != null && resp.retryAfterSec <= S.usageWaitMaxSec) {
+            read.phase = 'waiting';
+            claimsNotify();
+            later(runTry, Math.min(resp.retryAfterSec * 1000, S.mockUsageWaitMs));
+          } else {
+            finish({ ok: false, reason: 'usage-limit' });
+          }
+        }
+      }
+      attempt(1);
+    }
+    runTry();
+  }
+
+  // --- C-32 check (mock) -------------------------------------------------------
+  // The FrontRunner check's answer per claim. Findings carry severity,
+  // category, code, short and long message, interpretation and the line
+  // (C-32 "Data returned"); the risk band shows as a chip, never the score.
+  var CLAIM_CHECK_MOCK = Object.freeze({
+    900001: { result: 'Blocked', riskBand: 'High', findings: [
+      { severity: 'Blocking', category: 'Coding', code: 'MOD-25-DOC', line: '99213',
+        short: 'Modifier 25 needs a separately identifiable service',
+        long: 'An office visit billed with modifier 25 must document a significant, separately identifiable service on the same day.',
+        interpretation: 'Likely denial unless the visit note supports the separate service.' },
+      { severity: 'Advisory', category: 'Diagnosis', code: 'DX-SPECIFICITY', line: '99213',
+        short: 'R51.9 is unspecified',
+        long: 'Headache, unspecified; the documentation may support a more specific code.',
+        interpretation: 'May reduce payment or prompt a request for records.' },
+    ] },
+    900002: { result: 'Flagged', riskBand: 'Medium', findings: [
+      { severity: 'Advisory', category: 'Coordination of benefits', code: 'COB-ORDER', line: '99214',
+        short: 'Secondary payer order not confirmed',
+        long: 'A secondary policy is billed; its order for this plan year hasn’t been confirmed with the payer.',
+        interpretation: 'The secondary payer may hold the claim until the order is confirmed.' },
+    ] },
+    900003: { result: 'Clean', riskBand: 'Low', findings: [] },
+    900004: { result: 'Clean', riskBand: 'Low', findings: [] },
+    900010: { result: 'Clean', riskBand: 'Low', findings: [] },
+    900011: { result: 'Clean', riskBand: 'Low', findings: [] },
+  });
+  function claimCheckOutcome(claimId, atMs) {
+    var m = CLAIM_CHECK_MOCK[claimId] || { result: 'Clean', riskBand: 'Low', findings: [] };
+    if (claimsDemoMode() === 'check-skipped') {
+      m = { result: 'Skipped', riskBand: null, findings: [], skipReason: 'Claritev doesn’t check this claim type' };
+    }
+    var out = JSON.parse(JSON.stringify(m));
+    out.checkedAt = atMs;
+    out.checkedBy = 'you';
+    return out;
+  }
+  // The latest result category for the summary line (D-331): a never-checked
+  // claim is Not checked; a claim changed in athena after its check is Check
+  // again (C4); otherwise its stored result.
+  function claimCheckCategory(c, checks) {
+    var st = checks.stored[c.claimId];
+    if (!st) return 'Not checked';
+    if (new Date(c.lastModified).getTime() > st.checkedAt) return 'Check again';
+    return st.result;
+  }
+  // C-32's check-level gates (shown in place of the button).
+  function claimCheckGate() {
+    var m = claimsDemoMode();
+    if (m === 'check-not-in-plan') return CLAIMS_COPY.checkNotInPlan;
+    if (m === 'check-no-role') return CLAIMS_COPY.checkNoRole;
+    return null;
+  }
+
+  // Runs one check: live re-read first (C9), then the check itself (30 s, no
+  // automatic retry, C8). The result is stored for the patient it was run for.
+  function claimsRunCheck(claimId) {
+    var key = claimsPatientKey();
+    var checks = claimChecksFor(key);
+    if (checks.running[claimId]) return;
+    var run = { phase: 'checking', error: null };
+    checks.running[claimId] = run;
+    var mode = claimsDemoMode();
+    var done = false;
+    function stillHere() { return claimsPatientKey() === key; }
+    function settle(error, outcome) {
+      if (done) return;
+      done = true;
+      delete checks.running[claimId];
+      if (outcome) checks.stored[claimId] = outcome;
+      checks.lastError = checks.lastError || {};
+      if (error) checks.lastError[claimId] = error; else delete checks.lastError[claimId];
+      if (stillHere()) claimsNotify();
+    }
+    claimsNotify();
+    setTimeout(function () {
+      if (!done && checks.running[claimId] === run) { run.phase = 'still'; if (stillHere()) claimsNotify(); }
+    }, CLAIMS_SETTINGS.stillLoadingAtMs);
+    // C-12 re-read before the check (C9).
+    setTimeout(function () {
+      if (mode === 'check-reread-fails') { settle(CLAIMS_COPY.checkRereadFails); return; }
+      var r = claimsServerFilter(CLAIMS_ATHENA, claimsState.windowMonths);
+      var c = null;
+      (r.ok ? r.claims : []).forEach(function (x) { if (x.claimId === String(claimId)) c = x; });
+      if (!r.ok) { settle(CLAIMS_COPY.checkRereadFails); return; }
+      if (!c) { settle(CLAIMS_COPY.checkGone); return; }
+      if (mode === 'check-limit') { settle(CLAIMS_COPY.checkLimit); return; }
+      if (c.diagnoses.some(function (d) { return d.codeSet === 'ICD9'; })) { settle(CLAIMS_COPY.checkIcd9); return; }
+      if (mode === 'check-unavailable') {
+        setTimeout(function () { settle(CLAIMS_COPY.checkUnavailable); }, CLAIMS_SETTINGS.checkTimeoutMs);
+        return;
+      }
+      setTimeout(function () { settle(null, claimCheckOutcome(claimId, Date.now())); }, CLAIMS_SETTINGS.checkMs);
+    }, CLAIMS_SETTINGS.readMs);
+  }
+
+  // --- Summary line (collapsed key-status + status-dot tip) ------------------
+  function claimsSummaryLine() {
+    var gate = claimsGate();
+    if (gate) return claimsGateText(gate);
+    var s = claimsState;
+    if (s.inFlight) {
+      if (s.inFlight.phase === 'waiting') return CLAIMS_COPY.waiting;
+      if (s.inFlight.phase === 'still') return CLAIMS_COPY.stillLoading;
+      return CLAIMS_COPY.loading;
+    }
+    if (!s.result) return CLAIMS_COPY.notLoaded;
+    if (!s.result.ok) return CLAIMS_COPY.error;
+    var n = s.result.claims.length;
+    if (!n) return 'No open claims';
+    return n + (n === 1 ? ' open claim' : ' open claims');
+  }
+  function claimsDotStatus(green, amber) {
+    var s = claimsState;
+    if (claimsGate()) return { color: amber, tip: claimsSummaryLine() };
+    if (!s.result || s.inFlight) return null;
+    return { color: s.result.ok ? green : amber, tip: claimsSummaryLine() };
+  }
+
+  // --- Tones -------------------------------------------------------------------
+  var CLAIMS_TONES = {
+    neutral: ['hsl(210 40% 96%)', 'hsl(215 25% 27%)', 'hsl(214 32% 91%)'],
+    warning: ['var(--warning-bg)', '#9a3412', 'var(--warning-border)'],
+    info: ['var(--info-bg)', 'var(--info-fg)', 'var(--info-border)'],
+    danger: ['var(--danger-bg)', 'var(--danger-fg)', 'var(--danger-border)'],
+    success: ['var(--success-bg)', 'var(--success-fg)', 'var(--success-border)'],
+  };
+  // D-330: athena's status coloured by meaning, never green or red.
+  function claimsStatusTone(status) {
+    var s = String(status || '').toUpperCase();
+    if (s === 'HOLD' || s === 'ATHENAHOLD') return 'warning';
+    if (s === 'DROP') return 'info';
+    return 'neutral';
+  }
+  // D-331: the summary line's colours (FrontRunner's verdicts).
+  var CLAIM_CHECK_TONE = {
+    Blocked: 'danger', Flagged: 'warning', Clean: 'success', 'Check again': 'warning',
+    'Not checked': 'neutral', Skipped: 'neutral',
+  };
+  function claimsChip(text, toneKey) {
+    var t = CLAIMS_TONES[toneKey || 'neutral'];
+    var chip = el('span', null, text);
+    css(chip, {
+      display: 'inline-flex', alignItems: 'center', gap: '5px', background: t[0], color: t[1],
+      border: '1px solid ' + t[2], borderRadius: '999px', padding: '2px 10px',
+      fontSize: '12px', fontWeight: '600', lineHeight: '1.4', whiteSpace: 'normal',
+    });
+    return chip;
+  }
+  // "Primary HOLD" (list row) or "HOLD" (detail), coloured per D-330.
+  function claimsStatusChip(status, label) {
+    var chip = claimsChip('', claimsStatusTone(status));
+    if (label) {
+      var lab = el('span', null, label);
+      css(lab, { fontWeight: '500', opacity: '0.8' });
+      chip.appendChild(lab);
+    }
+    chip.appendChild(document.createTextNode(String(status)));
+    chip.setAttribute('data-claims-status', String(status));
+    chip.setAttribute('data-tone', claimsStatusTone(status));
+    return chip;
+  }
+  function claimsMoney(n) {
+    return (n == null || n === '' || isNaN(Number(n))) ? '—' : fmtMrfMoney(n);
+  }
+  // The appointments card's buttons (D-329): solid navy for Refresh, outlined
+  // for the secondary choice.
+  function claimsCardButton(label, primary) {
+    var b = el('button', null, label);
+    b.type = 'button';
+    css(b, {
+      background: primary ? THEME.navy : '#fff', color: primary ? '#fff' : THEME.navy,
+      border: '1px solid ' + THEME.navy, borderRadius: '8px', padding: '6px 12px',
+      fontSize: '12px', fontWeight: '600', cursor: 'pointer', fontFamily: 'inherit',
+      whiteSpace: 'nowrap',
+    });
+    return b;
+  }
+  function claimsSetDisabled(b, disabled) {
+    b.disabled = disabled;
+    css(b, { opacity: disabled ? '0.6' : '1', cursor: disabled ? 'default' : 'pointer' });
+  }
+  // The CIO load line (13px italic grey), the CIO waiting style (navy
+  // italic), and the CIO danger notice + Retry (D-329).
+  function claimsProgressNode(phase) {
+    var n = el('div', null, phase === 'waiting' ? CLAIMS_COPY.waiting
+      : phase === 'still' ? CLAIMS_COPY.stillLoading : CLAIMS_COPY.loading);
+    n.setAttribute('data-claims-state', phase === 'waiting' ? 'waiting' : phase === 'still' ? 'still-loading' : 'loading');
+    if (phase === 'waiting') css(n, { fontSize: '13px', color: THEME.navy, fontStyle: 'italic', fontWeight: '600', padding: '8px 0' });
+    else css(n, { fontSize: '13px', color: THEME.slate500, fontStyle: 'italic', padding: '8px 0' });
+    return n;
+  }
+  function claimsErrorBlock() {
+    var wrap = el('div');
+    wrap.setAttribute('data-claims-state', 'error');
+    var notice = cioNotice('danger', CLAIMS_COPY.error);
+    css(notice, { marginBottom: '8px' });
+    wrap.appendChild(notice);
+    var retry = claimsCardButton('Retry', false);
+    retry.setAttribute('data-claims-action', 'retry');
+    retry.addEventListener('click', function () { claimsEnsureRead('retry'); });
+    wrap.appendChild(retry);
+    return wrap;
+  }
+  function claimsGateBlock(g) {
+    if (!g.banner) {
+      var n = cioNotice('info', g.message);
+      n.setAttribute('data-claims-state', g.key);
+      return n;
+    }
+    // D-325: the plan banner, the platform's pattern without its button.
+    var t = CLAIMS_TONES.info;
+    var box = el('div');
+    box.setAttribute('data-claims-state', g.key);
+    box.setAttribute('role', 'status');
+    css(box, { background: t[0], color: t[1], border: '1px solid ' + t[2], borderRadius: '8px', padding: '10px 12px', marginBottom: '12px' });
+    var h = el('div', null, CLAIMS_COPY.bannerTitle);
+    css(h, { fontSize: '13px', fontWeight: '700' });
+    var b = el('div', null, CLAIMS_COPY.bannerBody);
+    css(b, { fontSize: '12px', marginTop: '2px' });
+    box.appendChild(h); box.appendChild(b);
+    return box;
   }
 
   // ---------------------------------------------------------------------------
-  // 24D2: claim DETAIL modal — direct-to-detail (single view per row; the card
-  // face already IS the list, so no stepped list view inside the modal). Shared
-  // 600px shell (navy header with patient name·MRN, Cancel footer, Esc/overlay
-  // close); renders straight from the working-copy claim object so mutations
-  // reflect automatically on re-open. Sections: claim header kv-grid (incl.
-  // Last checked stamp once a re-check has run) → findings (blocking→advisory→
-  // info, toned, with detail lines) → CPT lines vs MRF rates (honest "no
-  // contracted rate" marker; subtle variance note when billed exceeds contract)
-  // → footnote describing the Re-check rule. 24D3: the ONLY claim mutation is
-  // the footer's Re-check action (no resolve/override actions — per-claim only,
-  // no re-check-all; no per-row affordance, the row click already lands here).
+  // Claim detail (7b) + the claim check (C-32). Shared 600px shell. Opens only
+  // a claim in the patient's current open, in-scope list; any other claim
+  // number shows the combined message and no data (D-171).
   // ---------------------------------------------------------------------------
-  function openClaimDetailModal(claim) {
+  function openClaimDetailModal(claimId) {
     if (!currentPatient) return;
     var p = currentPatient;
     var prevFocus = document.activeElement;
+    var claim = claimsFindInScope(claimId);
+    var patientKey = claimsPatientKey();
+    var removeListener = null;
 
     var overlay = el('div');
     css(overlay, {
@@ -9842,15 +14717,17 @@
     var dialog = el('div');
     dialog.setAttribute('role', 'dialog');
     dialog.setAttribute('aria-modal', 'true');
-    dialog.setAttribute('aria-label', 'Claim ' + claim.id);
+    dialog.setAttribute('aria-label', 'Claim ' + claimId);
+    dialog.setAttribute('data-claim-detail', String(claimId));
     css(dialog, {
-      background: '#ffffff', borderRadius: '12px', width: '100%', maxWidth: '600px',
+      background: '#ffffff', borderRadius: '12px', width: '100%', maxWidth: 'min(760px, 100%)',
       maxHeight: '90vh', display: 'flex', flexDirection: 'column',
       boxShadow: '0 20px 45px rgba(0,0,0,0.28)', color: THEME.slate900, fontFamily: 'inherit',
     });
 
     function closeModal() {
-      deregisterCloser(); // 27B: idempotent — no-op when the registry already cleared it
+      deregisterCloser();
+      if (removeListener) { removeListener(); removeListener = null; }
       document.removeEventListener('keydown', onKey);
       if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
       if (prevFocus && typeof prevFocus.focus === 'function') prevFocus.focus();
@@ -9860,13 +14737,8 @@
     }
     overlay.addEventListener('click', function (e) { if (e.target === overlay) closeModal(); });
     document.addEventListener('keydown', onKey);
-    // 27B: a patient switch force-closes this modal through the shared
-    // registry (retires the 24D3 note: a stale claim detail can no longer
-    // survive a context switch; the Re-check timer's runPatientId bail-out
-    // still guards the 1s relabel window).
     var deregisterCloser = registerModalCloser(closeModal);
 
-    // --- header (shared shell: navy gradient, title + patient name·MRN) ---
     var head = el('div');
     css(head, {
       flex: 'none', display: 'flex', alignItems: 'center', justifyContent: 'space-between',
@@ -9875,13 +14747,12 @@
       backgroundImage: THEME.navyGradient,
     });
     var headText = el('div');
-    var hTitle = el('div', null, 'Claim ' + claim.id); css(hTitle, { fontSize: '16px', fontWeight: '700' });
+    var hTitle = el('div', null, 'Claim ' + claimId); css(hTitle, { fontSize: '16px', fontWeight: '700' });
     var hSub = el('div', null, identitySubLine(p));
     css(hSub, { fontSize: '12px', color: 'rgba(255,255,255,0.78)', marginTop: '2px' });
     headText.appendChild(hTitle); headText.appendChild(hSub);
     head.appendChild(headText);
 
-    // --- body ---
     var body = el('div');
     css(body, { flex: '1', minHeight: '0', overflowY: 'auto', padding: '20px', background: '#ffffff' });
 
@@ -9893,173 +14764,290 @@
       });
       return h;
     }
-
-    // 24D3: the whole body renders from the working-copy claim via ONE function
-    // so Re-check can re-render the modal in place after the mutation.
-    function renderDetail() {
-    while (body.firstChild) body.removeChild(body.firstChild);
-
-    // --- 1. Claim header: id + status + charge, then the kv-grid ---
-    var idLine = el('div');
-    css(idLine, { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' });
-    var idEl = el('span', null, claim.id);
-    css(idEl, { fontFamily: THEME.mono, fontWeight: '700', fontSize: '15px', color: THEME.slate900 });
-    var tone = CV_STATUS_TONES[claim.status] || CV_STATUS_TONES['Held for review'];
-    var badge = el('span', tone.icon || null, claim.status);
-    css(badge, {
-      display: 'inline-flex', alignItems: 'center', gap: '4px',
-      background: tone.bg, color: tone.fg, border: '1px solid ' + tone.border,
-      borderRadius: '999px', padding: '2px 10px', fontSize: '12px', fontWeight: '600',
-      whiteSpace: 'normal',
-    });
-    var charge = el('span', null, fmtMrfMoney(claim.charge));
-    css(charge, { fontWeight: '700', fontSize: '15px', color: THEME.slate900, marginLeft: 'auto' });
-    idLine.appendChild(idEl); idLine.appendChild(badge); idLine.appendChild(charge);
-    body.appendChild(idLine);
-
-    var kv = el('div');
-    css(kv, {
-      display: 'grid', gridTemplateColumns: '110px 1fr', gap: '6px 14px',
-      marginTop: '12px', fontSize: '13px',
-    });
-    function kvRow(label, valueNode) {
-      var l = el('div', null, label);
-      css(l, { color: THEME.slate500, fontWeight: '600', fontSize: '12px' });
-      kv.appendChild(l); kv.appendChild(valueNode);
+    function section(title) {
+      var wrap = el('div');
+      css(wrap, { marginTop: '20px' });
+      wrap.appendChild(sectionHeading(title));
+      body.appendChild(wrap);
+      return wrap;
     }
-    function kvText(label, text) {
-      var v = el('div', null, text);
-      css(v, { color: THEME.slate900 });
-      kvRow(label, v);
-    }
-    kvText('Payer \u00B7 Plan', claim.payer + ' \u2014 ' + claim.plan);
-    kvText('Service date', claim.serviceDate);
-    kvText('Eligibility', claim.eligibility);
-    // 24D3: per-check stamp (only after a re-check has run — the seed has none).
-    if (claim.lastChecked) kvText('Last checked', claim.lastChecked);
-    var rdyVal = el('div', null, claim.readiness);
-    css(rdyVal, {
-      color: (claim.readiness === 'Clean') ? '#16a34a'
-        : (claim.readiness === 'Not run' ? THEME.slate500 : '#d97706'),
-      fontWeight: (claim.readiness === 'Clean' || claim.readiness === 'Not run') ? '400' : '600',
-    });
-    kvRow('Readiness', rdyVal);
-    var riskVal = el('div', null, claim.risk.level + ' (' + claim.risk.score + ')');
-    css(riskVal, { color: CLAIM_RISK_COLORS[claim.risk.level] || THEME.slate500, fontWeight: '600' });
-    kvRow('Risk', riskVal);
-    body.appendChild(kv);
 
-    // --- 2. Findings (blocking → advisory → info, toned, with detail lines) ---
-    var findWrap = el('div');
-    css(findWrap, { marginTop: '20px' });
-    findWrap.appendChild(sectionHeading('Findings'));
-    var findList = el('div');
-    css(findList, { display: 'flex', flexDirection: 'column', gap: '8px' });
-    var ordered = (claim.findings || []).slice().sort(function (a, b) {
-      return (CLAIM_FINDING_ORDER[a.severity] || 0) - (CLAIM_FINDING_ORDER[b.severity] || 0);
-    });
-    if (!ordered.length) {
-      var clean = el('div');
-      var cleanTone = CV_STATUS_TONES['Ready to submit'];
-      css(clean, {
-        background: cleanTone.bg, border: '1px solid ' + cleanTone.border,
-        borderRadius: '8px', padding: '12px 14px', fontSize: '13px',
-        color: cleanTone.fg, fontWeight: '600',
-      });
-      clean.textContent = 'No findings \u2014 claim passed all checks';
-      findList.appendChild(clean);
+    if (!claim) {
+      var msg = cioNotice('info', CLAIMS_COPY.unavailable);
+      msg.setAttribute('data-claims-state', 'unavailable');
+      body.appendChild(msg);
+    } else {
+      renderAthenaClaim();
+      var checkWrap = el('div');
+      checkWrap.setAttribute('data-claim-check', '');
+      css(checkWrap, { marginTop: '24px', paddingTop: '16px', borderTop: '1px solid ' + THEME.border });
+      body.appendChild(checkWrap);
+      var paintCheck = function () { renderCheckSection(checkWrap); };
+      paintCheck();
+      claimsListeners.push(paintCheck);
+      removeListener = function () {
+        var i = claimsListeners.indexOf(paintCheck);
+        if (i !== -1) claimsListeners.splice(i, 1);
+      };
     }
-    ordered.forEach(function (f) {
-      var ft = CLAIM_FINDING_TONES[f.severity] || CLAIM_FINDING_TONES.info;
-      var box = el('div');
-      css(box, {
-        background: ft.bg, border: '1px solid ' + ft.border,
-        borderRadius: '8px', padding: '10px 12px',
-      });
-      var topLine = el('div');
-      css(topLine, { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' });
-      var sev = el('span', null, f.severity);
-      css(sev, {
-        color: ft.fg, fontSize: '12px', fontWeight: '700',
-        textTransform: 'uppercase', letterSpacing: '0.05em', flex: '0 0 auto',
-      });
-      var lab = el('span', null, f.label);
-      css(lab, { fontSize: '13px', fontWeight: '600', color: THEME.slate900 });
-      topLine.appendChild(sev); topLine.appendChild(lab);
-      box.appendChild(topLine);
-      if (f.detail) {
-        var det = el('div', null, f.detail);
-        css(det, { fontSize: '12px', color: THEME.slate500, marginTop: '4px', lineHeight: '1.45' });
-        box.appendChild(det);
+
+    function renderAthenaClaim() {
+      // Header line: claim number, date of service, total billed.
+      var idLine = el('div');
+      css(idLine, { display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap' });
+      var idEl = el('span', null, claim.claimId);
+      css(idEl, { fontFamily: THEME.mono, fontWeight: '700', fontSize: '15px', color: THEME.slate900 });
+      var dos = el('span', null, 'DOS ' + fmtRunDate(claim.serviceDate));
+      css(dos, { fontSize: '13px', color: THEME.slate500 });
+      var total = el('span', null, claimsMoney(claim.totalBilled));
+      total.setAttribute('data-claim-total', '');
+      css(total, { fontWeight: '700', fontSize: '15px', color: THEME.slate900, marginLeft: 'auto' });
+      idLine.appendChild(idEl); idLine.appendChild(dos); idLine.appendChild(total);
+      body.appendChild(idLine);
+
+      var coverage = claimsCoverageRead(p);
+      function coverageName(payer) {
+        if (!claimsPayerPresent(payer, false) || !coverage) return '—';
+        return coverage[String(payer.policyId)] || '—';
       }
-      findList.appendChild(box);
-    });
-    findWrap.appendChild(findList);
-    body.appendChild(findWrap);
-
-    // --- 3. CPT lines vs MRF rates (the contracted-rate signals) ---
-    var cptWrap = el('div');
-    css(cptWrap, { marginTop: '20px' });
-    cptWrap.appendChild(sectionHeading('CPT lines vs MRF rates'));
-    var cptList = el('div');
-    css(cptList, { display: 'flex', flexDirection: 'column', gap: '6px' });
-    (claim.lines || []).forEach(function (ln) {
-      var lnRow = el('div');
-      css(lnRow, {
-        display: 'flex', flexDirection: 'column', gap: '3px',
-        border: '1px solid ' + THEME.borderSoft, borderRadius: '8px',
-        padding: '8px 12px', background: '#fff',
+      var kv = el('div');
+      css(kv, {
+        display: 'grid', gridTemplateColumns: 'minmax(120px, max-content) minmax(0, 1fr)',
+        gap: '6px 14px', marginTop: '12px', fontSize: '13px',
       });
-      var lnTop = el('div');
-      css(lnTop, { display: 'flex', alignItems: 'baseline', gap: '10px' });
-      var code = el('span', null, ln.cpt);
-      css(code, { fontFamily: THEME.mono, fontWeight: '700', fontSize: '13px', color: THEME.slate900, flex: '0 0 auto' });
-      var desc = el('span', null, ln.description);
-      css(desc, {
-        fontSize: '13px', color: THEME.slate500, flex: '1 1 auto', minWidth: '0',
-        overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-      });
-      var billed = el('span', null, fmtMrfMoney(ln.billed));
-      css(billed, { fontWeight: '700', fontSize: '13px', color: THEME.slate900, flex: '0 0 auto' });
-      lnTop.appendChild(code); lnTop.appendChild(desc); lnTop.appendChild(billed);
-      lnRow.appendChild(lnTop);
+      function kvText(label, text, key) {
+        var l = el('div', null, label);
+        css(l, { color: THEME.slate500, fontWeight: '600', fontSize: '12px' });
+        var v = el('div', null, text == null || text === '' ? '—' : String(text));
+        if (key) v.setAttribute('data-claim-field', key);
+        css(v, { color: THEME.slate900, minWidth: '0', overflowWrap: 'anywhere' });
+        kv.appendChild(l); kv.appendChild(v);
+      }
+      kvText('Department', claim.departmentName, 'department');
+      kvText('Billing provider ID', claim.billingProviderId, 'billing-provider');
+      kvText('Rendering provider ID', claim.renderingProviderId, 'rendering-provider');
+      kvText('Scheduling provider ID', claim.schedulingProviderId, 'scheduling-provider');
+      kvText('Primary coverage billed', coverageName(claim.primaryPayer), 'primary-coverage');
+      kvText('Secondary coverage billed', coverageName(claim.secondaryPayer), 'secondary-coverage');
+      body.appendChild(kv);
 
-      var rate = claimMrfRate(claim, ln.cpt);
-      var lnSub = el('div');
-      css(lnSub, { display: 'flex', alignItems: 'baseline', gap: '10px', fontSize: '12px', flexWrap: 'wrap' });
-      if (rate) {
-        var contracted = el('span', null, 'Contracted: ' + fmtMrfMoney(rate.negotiatedRate));
-        css(contracted, { color: THEME.slate500 });
-        lnSub.appendChild(contracted);
-        var diff = ln.billed - rate.negotiatedRate;
-        if (diff >= 1) {
-          var varn = el('span', null, '+' + fmtMrfMoney(diff) + ' over contract');
-          css(varn, { color: '#d97706', fontWeight: '600' });
-          lnSub.appendChild(varn);
+      var payers = section('Payer statuses');
+      var plist = el('div');
+      css(plist, { display: 'flex', flexDirection: 'column', gap: '6px' });
+      [['Primary', claim.primaryPayer, false], ['Secondary', claim.secondaryPayer, false], ['Patient', claim.patientPayer, true]]
+        .forEach(function (row) {
+          var line = el('div');
+          line.setAttribute('data-payer', row[0].toLowerCase());
+          css(line, { display: 'flex', alignItems: 'center', gap: '10px' });
+          var lab = el('span', null, row[0]);
+          css(lab, { fontSize: '12px', fontWeight: '600', color: THEME.slate500, minWidth: '80px' });
+          line.appendChild(lab);
+          if (claimsPayerPresent(row[1], row[2])) {
+            line.appendChild(claimsStatusChip(row[1].status));
+          } else {
+            var dash = el('span', null, '—');
+            dash.setAttribute('data-claims-status', '—');
+            css(dash, { fontSize: '13px', color: THEME.slate500 });
+            line.appendChild(dash);
+          }
+          plist.appendChild(line);
+        });
+      payers.appendChild(plist);
+
+      // Procedure lines in today's CPT-line boxes; modifiers as chips; no units.
+      var procs = section('Procedure lines');
+      var lineList = el('div');
+      css(lineList, { display: 'flex', flexDirection: 'column', gap: '6px' });
+      (claim.procedures || []).forEach(function (ln) {
+        var pc = claimsSplitProcedureCode(ln.procedureCode);
+        var row = el('div');
+        row.setAttribute('data-procedure-line', pc.code);
+        css(row, {
+          display: 'flex', flexDirection: 'column', gap: '3px',
+          border: '1px solid ' + THEME.borderSoft, borderRadius: '8px', padding: '8px 12px', background: '#fff',
+        });
+        var top = el('div');
+        css(top, { display: 'flex', alignItems: 'baseline', gap: '8px', flexWrap: 'wrap' });
+        var code = el('span', null, pc.code);
+        code.setAttribute('data-procedure-code', '');
+        css(code, { fontFamily: THEME.mono, fontWeight: '700', fontSize: '13px', color: THEME.slate900, flex: '0 0 auto' });
+        top.appendChild(code);
+        pc.modifiers.forEach(function (m) {
+          var chip = claimsChip(m, 'neutral');
+          chip.setAttribute('data-modifier', m);
+          css(chip, { fontFamily: THEME.mono, padding: '0 7px' });
+          top.appendChild(chip);
+        });
+        var desc = el('span', null, ln.description || '—');
+        css(desc, { fontSize: '13px', color: THEME.slate500, flex: '1 1 120px', minWidth: '0' });
+        top.appendChild(desc);
+        var billed = el('span', null, claimsMoney(ln.billed));
+        billed.setAttribute('data-procedure-billed', '');
+        css(billed, { fontWeight: '700', fontSize: '13px', color: THEME.slate900, flex: '0 0 auto', marginLeft: 'auto' });
+        top.appendChild(billed);
+        row.appendChild(top);
+        var sub = el('div');
+        css(sub, { display: 'flex', alignItems: 'baseline', gap: '10px', fontSize: '12px', flexWrap: 'wrap' });
+        var exp = el('span');
+        exp.setAttribute('data-procedure-expected', '');
+        var expText = 'Expected ' + claimsMoney(ln.allowed);
+        if (ln.allowed != null && (ln.low != null || ln.high != null)) {
+          expText += ' (' + claimsMoney(ln.low) + '–' + claimsMoney(ln.high) + ')';
         }
-      } else {
-        // Honest rate signal: this CPT has no MRF row for the claim's plan.
-        var none = el('span', null, 'No contracted rate on file for ' + claim.plan);
-        css(none, { color: THEME.slate500, fontStyle: 'italic' });
-        lnSub.appendChild(none);
+        exp.textContent = expText;
+        css(exp, { color: THEME.slate500 });
+        sub.appendChild(exp);
+        // "Look up rate" (C-12; D-110 as amended 2026-12-04): Rate Search
+        // with Code type CPT and this line's code filled in.
+        var look = el('button', null, CLAIMS_COPY.lookUpRate);
+        look.type = 'button';
+        look.setAttribute('data-look-up-rate', pc.code);
+        css(look, {
+          background: 'none', border: 'none', padding: '0', marginLeft: 'auto', cursor: 'pointer',
+          fontFamily: 'inherit', fontSize: '12px', fontWeight: '600', color: THEME.navy, textDecoration: 'underline',
+        });
+        look.addEventListener('click', function () { openMrfRateSearchModal({ codeType: 'CPT', code: pc.code }); });
+        sub.appendChild(look);
+        row.appendChild(sub);
+        lineList.appendChild(row);
+      });
+      procs.appendChild(lineList);
+
+      var dx = section('Diagnoses');
+      var dxList = el('div');
+      css(dxList, { display: 'flex', flexDirection: 'column', gap: '6px' });
+      (claim.diagnoses || []).forEach(function (d) {
+        var row = el('div');
+        row.setAttribute('data-diagnosis', d.code);
+        css(row, { display: 'flex', alignItems: 'baseline', gap: '8px', flexWrap: 'wrap', fontSize: '13px' });
+        var c = el('span', null, d.code);
+        css(c, { fontFamily: THEME.mono, fontWeight: '700', color: THEME.slate900 });
+        var set = el('span', null, d.codeSet === 'ICD9' ? 'ICD-9' : d.codeSet === 'ICD10' ? 'ICD-10' : (d.codeSet || '—'));
+        css(set, { fontSize: '12px', color: THEME.slate500 });
+        var de = el('span', null, d.description || '—');
+        css(de, { color: THEME.slate900, minWidth: '0' });
+        row.appendChild(c); row.appendChild(set); row.appendChild(de);
+        dxList.appendChild(row);
+      });
+      if (!(claim.diagnoses || []).length) {
+        var none = el('div', null, '—');
+        css(none, { fontSize: '13px', color: THEME.slate500 });
+        dxList.appendChild(none);
       }
-      lnRow.appendChild(lnSub);
-      cptList.appendChild(lnRow);
-    });
-    cptWrap.appendChild(cptList);
-    body.appendChild(cptWrap);
+      dx.appendChild(dxList);
+    }
 
-    // --- 4. Footer note — honest description of what Re-check actually does ---
-    var note = el('div', null,
-      'Findings reflect ACE coding checks and MRF rate signals for this claim. ' +
-      'Re-check re-validates the claim: advisory and informational findings clear, ' +
-      'but blocking findings persist until corrected in the billing system.');
-    css(note, { marginTop: '20px', fontSize: '12px', color: THEME.slate500, fontStyle: 'italic', lineHeight: '1.5' });
-    body.appendChild(note);
-    } // end renderDetail
-    renderDetail();
+    // The claim check (C-32, D-331). Renders from the patient's stored checks.
+    function renderCheckSection(wrap) {
+      while (wrap.firstChild) wrap.removeChild(wrap.firstChild);
+      if (claimsPatientKey() !== patientKey) return;
+      var checks = claimChecksFor(patientKey);
+      var stored = checks.stored[claim.claimId];
+      var running = checks.running[claim.claimId];
+      var lastError = checks.lastError && checks.lastError[claim.claimId];
 
-    // --- footer (Re-check primary + Cancel) ---
+      var h = el('div', null, 'Claim check (FrontRunner)');
+      css(h, { fontFamily: 'Manrope, Inter, sans-serif', fontSize: '14px', fontWeight: '600', color: THEME.slate900, marginBottom: '10px' });
+      wrap.appendChild(h);
+
+      if (stored) {
+        var line = el('div');
+        css(line, { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' });
+        var rc = claimsChip(stored.result, CLAIM_CHECK_TONE[stored.result] || 'neutral');
+        rc.setAttribute('data-check-result', stored.result);
+        line.appendChild(rc);
+        if (stored.riskBand) {
+          var rb = claimsChip('Risk: ' + stored.riskBand, 'neutral');
+          rb.setAttribute('data-check-risk-band', stored.riskBand);
+          line.appendChild(rb);
+        }
+        var when = el('span', null, 'Checked ' + claimsWhen(stored.checkedAt) + ' by ' + stored.checkedBy);
+        when.setAttribute('data-check-when', '');
+        css(when, { fontSize: '12px', color: THEME.slate500 });
+        line.appendChild(when);
+        wrap.appendChild(line);
+        if (new Date(claim.lastModified).getTime() > stored.checkedAt) {
+          var ch = cioNotice('warning', CLAIMS_COPY.changedSince);
+          ch.setAttribute('data-check-changed', '');
+          css(ch, { marginTop: '10px', marginBottom: '0' });
+          wrap.appendChild(ch);
+        }
+        if (stored.result === 'Skipped') {
+          var sk = el('div', null, 'This claim was skipped: ' + stored.skipReason);
+          sk.setAttribute('data-check-skipped', '');
+          css(sk, { fontSize: '13px', color: THEME.slate900, marginTop: '10px' });
+          wrap.appendChild(sk);
+        }
+        var used = el('div');
+        css(used, { fontSize: '12px', color: THEME.slate500, marginTop: '8px', lineHeight: '1.5' });
+        used.appendChild(el('div', null, CLAIMS_COPY.usedIdentity));
+        used.appendChild(el('div', null, CLAIMS_COPY.usedNoUnits));
+        used.setAttribute('data-check-used', '');
+        wrap.appendChild(used);
+        var fl = el('div');
+        css(fl, { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '10px' });
+        (stored.findings || []).forEach(function (f) {
+          var tone = f.severity === 'Blocking' ? 'danger' : f.severity === 'Advisory' ? 'warning' : 'info';
+          var t = CLAIMS_TONES[tone];
+          var box = el('div');
+          box.setAttribute('data-finding', f.code);
+          css(box, { background: t[0], border: '1px solid ' + t[2], borderRadius: '8px', padding: '10px 12px' });
+          var top = el('div');
+          css(top, { display: 'flex', alignItems: 'baseline', gap: '8px', flexWrap: 'wrap' });
+          var sev = el('span', null, f.severity);
+          css(sev, { color: t[1], fontSize: '12px', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '0.05em' });
+          var sh = el('span', null, f.short);
+          css(sh, { fontSize: '13px', fontWeight: '600', color: THEME.slate900 });
+          top.appendChild(sev); top.appendChild(sh);
+          box.appendChild(top);
+          var meta = el('div', null, f.category + ' · ' + f.code + ' · Line ' + f.line);
+          css(meta, { fontSize: '12px', color: THEME.slate500, marginTop: '3px' });
+          box.appendChild(meta);
+          var lg = el('div', null, f.long);
+          css(lg, { fontSize: '12px', color: THEME.slate900, marginTop: '4px', lineHeight: '1.45' });
+          box.appendChild(lg);
+          var it = el('div', null, f.interpretation);
+          css(it, { fontSize: '12px', color: THEME.slate500, marginTop: '4px', fontStyle: 'italic', lineHeight: '1.45' });
+          box.appendChild(it);
+          fl.appendChild(box);
+        });
+        wrap.appendChild(fl);
+      } else {
+        var nc = el('div', null, CLAIMS_COPY.notChecked);
+        nc.setAttribute('data-check-state', 'not-checked');
+        css(nc, { fontSize: '13px', color: THEME.slate500 });
+        wrap.appendChild(nc);
+      }
+
+      if (lastError && !running) {
+        var er = cioNotice(lastError === CLAIMS_COPY.checkLimit ? 'warning' : 'danger', lastError);
+        er.setAttribute('data-check-error', '');
+        css(er, { marginTop: '10px', marginBottom: '0' });
+        wrap.appendChild(er);
+      }
+
+      var actions = el('div');
+      css(actions, { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '10px', marginTop: '12px' });
+      var gate = claimCheckGate();
+      if (gate) {
+        var g = el('div', null, gate);
+        g.setAttribute('data-check-gate', '');
+        css(g, { fontSize: '12px', color: THEME.slate500, fontStyle: 'italic', marginRight: 'auto' });
+        actions.appendChild(g);
+      } else if (running) {
+        var pr = el('div', null, running.phase === 'still' ? CLAIMS_COPY.stillChecking : CLAIMS_COPY.checking);
+        pr.setAttribute('data-check-state', running.phase === 'still' ? 'still-checking' : 'checking');
+        css(pr, { fontSize: '13px', color: THEME.slate500, fontStyle: 'italic', marginRight: 'auto' });
+        actions.appendChild(pr);
+      } else {
+        var btn = cioButton(stored ? CLAIMS_COPY.checkAgain : CLAIMS_COPY.checkClaim);
+        btn.setAttribute('data-check-action', stored ? 'check-again' : 'check');
+        btn.addEventListener('click', function () { claimsRunCheck(claim.claimId); });
+        actions.appendChild(btn);
+      }
+      wrap.appendChild(actions);
+    }
+
     var footer = el('div');
     css(footer, {
       flex: 'none', display: 'flex', justifyContent: 'flex-end', gap: '10px',
@@ -10075,206 +15063,233 @@
     cancel.addEventListener('click', closeModal);
     footer.appendChild(cancel);
 
-    // 24D3: the Re-check action — the app's established async pattern (disable +
-    // relabel ~1s), strict Step-16 patient scoping (runPatientId captured at
-    // click; if the athena context switched patients mid-run, ABORT without
-    // mutating — the D1 re-seed already reset the working copy). On completion:
-    // mutate via recheckClaim, re-render the modal in place, then re-render the
-    // card + refresh collapse key-status/dot (all recompute from claimStats()/
-    // claimsSummaryLine() — the single sources).
-    var recheck = el('button', null, 'Re-check'); recheck.type = 'button';
-    css(recheck, {
-      background: THEME.navy, color: '#fff', border: '1px solid ' + THEME.navy,
-      borderRadius: '8px', padding: '8px 18px', fontSize: '13px', fontWeight: '600',
-      cursor: 'pointer', fontFamily: 'inherit',
-    });
-    recheck.addEventListener('click', function () {
-      if (recheck.disabled) return;
-      var runPatientId = currentAthenaContext && currentAthenaContext.patientId;
-      var original = recheck.textContent;
-      recheck.disabled = true;
-      recheck.classList.add('is-pending');
-      recheck.textContent = 'Re-checking\u2026';
-      setTimeout(function () {
-        recheck.disabled = false;
-        recheck.classList.remove('is-pending');
-        recheck.textContent = original;
-        if (currentAthenaContext && currentAthenaContext.patientId !== runPatientId) return;
-        recheckClaim(claim);
-        renderDetail();
-        if (currentPatient) renderClaimValidationCard(currentPatient);
-        wireCollapsibleCards(); // refresh collapsed key-status (idempotent)
-      }, 1000);
-    });
-    footer.appendChild(recheck);
-
     dialog.appendChild(head); dialog.appendChild(body); dialog.appendChild(footer);
     overlay.appendChild(dialog);
     document.body.appendChild(overlay);
     cancel.focus();
   }
 
+  // ---------------------------------------------------------------------------
+  // The card (7a, 7c, 7e; D-329) — Clearline tab. Freshness line + buttons,
+  // the check summary line (D-331), then one of: a gate, the loading/waiting
+  // state, the error with Retry, the empty message, or the rows.
+  // ---------------------------------------------------------------------------
   function renderClaimValidationCard(p) {
     var grid = document.querySelector('#tab-clearline .card-grid');
     if (!grid) return;
     var existing = $('claim-validation-card');
-    // Step 13: position-stable re-render (see renderRealTimeVerificationCard).
     var mountBefore = existing && existing.parentNode === grid ? existing.nextSibling : null;
     if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
 
+    var s = claimsState;
     var card = el('section', 'card');
     card.id = 'claim-validation-card';
-    card.setAttribute('aria-label', 'Claim Validation');
+    card.setAttribute('aria-label', CLAIMS_COPY.title);
     css(card, { position: 'relative' });
 
-    card.appendChild(el('h2', null, 'Claim Validation'));
-    card.appendChild(el('p', 'card-sub',
-      'Pre-submission claim integrity review \u2014 ACE coding checks + MRF rate signals'));
+    card.appendChild(el('h2', null, CLAIMS_COPY.title));
+    card.appendChild(el('p', 'card-sub', CLAIMS_COPY.sub));
 
-    // Status tiles — the reference's tile strip, patient-scoped. Tile set chosen
-    // for a single patient's few claims: Total / Ready / Held / Needs attention /
-    // Pass rate ("Skipped 0" adds nothing at this scale). All derived.
-    var s = claimStats();
-    var tiles = el('div');
-    css(tiles, { display: 'flex', flexWrap: 'wrap', gap: '8px', marginTop: '12px' });
-    [
-      ['Total', String(s.total)],
-      ['Ready', String(s.ready)],
-      ['Held', String(s.held)],
-      ['Needs attention', String(s.needsAttention)],
-      ['Pass rate', s.passRate + '%'],
-    ].forEach(function (t) {
-      var tile = el('div');
-      css(tile, {
-        border: '1px solid ' + THEME.borderSoft, borderRadius: '8px',
-        padding: '6px 12px', background: '#fff', flex: '1 1 auto',
-        minWidth: '86px', textAlign: 'center',
+    var gate = claimsGate();
+    if (gate) {
+      var gb = claimsGateBlock(gate);
+      css(gb, { marginTop: '12px' });
+      card.appendChild(gb);
+    } else {
+      // Freshness line (the Appointments card's, D-329).
+      var srcRow = el('div');
+      css(srcRow, {
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+        gap: '10px', flexWrap: 'wrap', marginTop: '12px',
       });
-      var val = el('div', null, t[1]);
-      css(val, { fontSize: '16px', fontWeight: '700', color: THEME.slate900 });
-      var lab = el('div', null, t[0]);
-      css(lab, {
-        fontSize: '12px', fontWeight: '600', color: THEME.slate500,
-        textTransform: 'uppercase', letterSpacing: '0.04em', marginTop: '2px',
-      });
-      tile.appendChild(val); tile.appendChild(lab);
-      tiles.appendChild(tile);
-    });
-    card.appendChild(tiles);
-
-    // Claims list — 23B-style compact rows (NOT a wide table). 24D2: rows are
-    // now navigable — GFE-list-row affordance (button, hover border/shadow,
-    // trailing chevron) opening the read-only claim-detail modal.
-    var list = el('div');
-    css(list, { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '12px' });
-    if (!CLAIMS.length) {
-      var empty = el('div', null, 'No claims on file for this patient.');
-      css(empty, { fontSize: '13px', color: THEME.slate500 });
-      list.appendChild(empty);
-    }
-    CLAIMS.forEach(function (c) {
-      var row = el('button');
-      row.type = 'button';
-      row.setAttribute('data-claim-id', c.id);
-      row.setAttribute('aria-label', 'Open claim ' + c.id);
-      css(row, {
-        display: 'flex', alignItems: 'center', gap: '12px', width: '100%',
-        textAlign: 'left', border: '1px solid ' + THEME.borderSoft, borderRadius: '8px',
-        padding: '10px 12px', background: '#fff', cursor: 'pointer', fontFamily: 'inherit',
-        transition: 'border-color 0.15s ease, box-shadow 0.15s ease',
-      });
-      row.addEventListener('mouseenter', function () {
-        row.style.borderColor = THEME.teal; row.style.boxShadow = '0 1px 6px rgba(15,23,42,0.08)';
-      });
-      row.addEventListener('mouseleave', function () {
-        row.style.borderColor = THEME.borderSoft; row.style.boxShadow = 'none';
-      });
-      row.addEventListener('click', function () { openClaimDetailModal(c); });
-
-      // Info column (flex 1) — the D1 content lines live here; chevron trails.
-      var info = el('div');
-      css(info, { display: 'flex', flexDirection: 'column', gap: '6px', flex: '1', minWidth: '0' });
-
-      // Top line: claim ID + status badge + charge (right-aligned).
-      var top = el('div');
-      css(top, { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' });
-      var id = el('span', null, c.id);
-      css(id, { fontFamily: THEME.mono, fontWeight: '700', fontSize: '13px', color: THEME.slate900 });
-      var tone = CV_STATUS_TONES[c.status] || CV_STATUS_TONES['Held for review'];
-      var badge = el('span', tone.icon || null, c.status);
-      css(badge, {
-        display: 'inline-flex', alignItems: 'center', gap: '4px',
-        background: tone.bg, color: tone.fg, border: '1px solid ' + tone.border,
-        borderRadius: '999px', padding: '2px 10px', fontSize: '12px', fontWeight: '600',
-        whiteSpace: 'normal',
-      });
-      var charge = el('span', null, fmtMrfMoney(c.charge));
-      css(charge, { fontWeight: '700', fontSize: '13px', color: THEME.slate900, marginLeft: 'auto' });
-      top.appendChild(id); top.appendChild(badge); top.appendChild(charge);
-      info.appendChild(top);
-
-      // Sub line 1: payer · plan · service date.
-      var meta1 = el('div', null,
-        c.payer + ' \u2014 ' + c.plan + ' \u00B7 DOS ' + c.serviceDate);
-      css(meta1, { fontSize: '12px', color: THEME.slate500 });
-      info.appendChild(meta1);
-
-      // Sub line 2: eligibility · readiness · risk (level + score).
-      var meta2 = el('div');
-      css(meta2, { display: 'flex', flexWrap: 'wrap', gap: '4px 14px', fontSize: '12px' });
-      var elig = el('span', null, 'Eligibility: ' + c.eligibility);
-      css(elig, { color: THEME.slate500 });
-      var rdy = el('span', null, 'Readiness: ' + c.readiness);
-      css(rdy, {
-        color: (c.readiness === 'Clean') ? '#16a34a' : (c.readiness === 'Not run' ? THEME.slate500 : '#d97706'),
-        fontWeight: (c.readiness === 'Clean' || c.readiness === 'Not run') ? '400' : '600',
-      });
-      var risk = el('span', null, 'Risk: ' + c.risk.level + ' (' + c.risk.score + ')');
-      css(risk, { color: CLAIM_RISK_COLORS[c.risk.level] || THEME.slate500, fontWeight: '600' });
-      meta2.appendChild(elig); meta2.appendChild(rdy); meta2.appendChild(risk);
-      info.appendChild(meta2);
-
-      // Findings summary — compact severity-count chips, or an honest "No
-      // findings". 24D2: tones come from the shared CLAIM_FINDING_TONES (same
-      // palette as the detail modal's finding rows — single source).
-      var counts = { blocking: 0, advisory: 0, info: 0 };
-      (c.findings || []).forEach(function (f) { if (counts[f.severity] != null) counts[f.severity] += 1; });
-      var fWrap = el('div');
-      css(fWrap, { display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' });
-      var any = false;
-      ['blocking', 'advisory', 'info'].forEach(function (sev) {
-        if (!counts[sev]) return;
-        any = true;
-        var ct = CLAIM_FINDING_TONES[sev];
-        var chip = el('span', null, counts[sev] + ' ' + sev);
-        css(chip, {
-          background: ct.bg, color: ct.fg, border: '1px solid ' + ct.border,
-          borderRadius: '999px', padding: '1px 8px', fontSize: '12px', fontWeight: '600',
-        });
-        fWrap.appendChild(chip);
-      });
-      if (!any) {
-        var none = el('span', null, 'No findings');
-        css(none, { fontSize: '12px', color: THEME.slate500 });
-        fWrap.appendChild(none);
+      // The stamp column takes the space left and wraps inside it; the two
+      // buttons never wrap or shrink. At the 600px panel this keeps both
+      // buttons on the stamp's line (the Appointments card has only one).
+      // Narrower than that, the whole button group drops below as before.
+      var meta = el('div');
+      css(meta, { display: 'flex', flexDirection: 'column', gap: '2px', flex: '1 1 200px', minWidth: '0' });
+      if (s.result && s.result.ok) {
+        var stampText = claimsFetchedStamp(s.result.readAt);
+        var stamp = el('span');
+        // Keep the date and time together so a wrap never strands "PM".
+        var cut = stampText.lastIndexOf('fetched ');
+        if (cut >= 0) {
+          stamp.appendChild(document.createTextNode(stampText.slice(0, cut + 8)));
+          var when = el('span', null, stampText.slice(cut + 8));
+          css(when, { whiteSpace: 'nowrap' });
+          stamp.appendChild(when);
+        } else {
+          stamp.textContent = stampText;
+        }
+        stamp.setAttribute('data-claims-stamp', '');
+        css(stamp, { fontSize: '12px', color: THEME.slate500 });
+        meta.appendChild(stamp);
       }
-      info.appendChild(fWrap);
+      var win = el('span', null, 'Window: Last ' + s.windowMonths + ' months');
+      win.setAttribute('data-claims-window', String(s.windowMonths));
+      css(win, { fontSize: '12px', color: THEME.slate500 });
+      meta.appendChild(win);
+      srcRow.appendChild(meta);
 
-      // Trailing chevron — the GFE-list navigation affordance.
-      var chev = el('span', null, '\u203A');
-      css(chev, { fontSize: '20px', color: THEME.slate500, lineHeight: '1', flex: '0 0 auto', alignSelf: 'center' });
+      var btns = el('div');
+      css(btns, { display: 'flex', alignItems: 'center', gap: '8px', flex: '0 0 auto' });
+      if (s.windowMonths < CLAIMS_SETTINGS.maxWindowMonths) {
+        var widen = claimsCardButton(CLAIMS_COPY.widen, false);
+        widen.setAttribute('data-claims-action', 'widen');
+        if (s.inFlight) claimsSetDisabled(widen, true);
+        widen.addEventListener('click', function () {
+          if (widen.disabled || claimsState !== s) return;
+          s.windowMonths = CLAIMS_SETTINGS.maxWindowMonths;
+          claimsEnsureRead('widen');
+        });
+        btns.appendChild(widen);
+      }
+      var refresh = claimsCardButton(CLAIMS_COPY.refresh, true);
+      refresh.setAttribute('data-claims-action', 'refresh');
+      if (s.inFlight) claimsSetDisabled(refresh, true);
+      refresh.addEventListener('click', function () {
+        if (refresh.disabled) return;
+        claimsEnsureRead('refresh');
+      });
+      btns.appendChild(refresh);
+      srcRow.appendChild(btns);
+      card.appendChild(srcRow);
 
-      row.appendChild(info); row.appendChild(chev);
-      list.appendChild(row);
-    });
-    card.appendChild(list);
+      // Check summary line (D-331): only after a successful read.
+      if (s.result && s.result.ok && s.result.claims.length && !s.inFlight) {
+        var checks = claimChecksFor(claimsPatientKey());
+        var counts = {};
+        s.result.claims.forEach(function (c) {
+          var k = claimCheckCategory(c, checks);
+          counts[k] = (counts[k] || 0) + 1;
+        });
+        var sum = el('div');
+        sum.setAttribute('data-claims-summary', '');
+        css(sum, { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px', marginTop: '10px' });
+        ['Blocked', 'Flagged', 'Clean', 'Check again', 'Skipped', 'Not checked'].forEach(function (k) {
+          if (!counts[k]) return;
+          var chip = claimsChip(counts[k] + ' ' + k.toLowerCase(), CLAIM_CHECK_TONE[k]);
+          chip.setAttribute('data-summary', k);
+          sum.appendChild(chip);
+        });
+        card.appendChild(sum);
+      }
 
-    grid.insertBefore(card, mountBefore); // Step 13: back into the same slot
+      var list = el('div');
+      css(list, { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '12px' });
+      if (s.inFlight) {
+        list.appendChild(claimsProgressNode(s.inFlight.phase));
+      } else if (s.result && !s.result.ok) {
+        list.appendChild(claimsErrorBlock());
+      } else if (s.result && s.result.ok && !s.result.claims.length) {
+        var empty = el('div', null, CLAIMS_COPY.empty);
+        empty.setAttribute('data-claims-state', 'empty');
+        css(empty, { fontSize: '13px', color: THEME.slate500 });
+        list.appendChild(empty);
+      } else if (s.result && s.result.ok) {
+        list.setAttribute('data-claims-list', '');
+        s.result.claims.forEach(function (c) { list.appendChild(claimsListRow(c)); });
+      }
+      card.appendChild(list);
+    }
 
-    // Same 24C timing rule: dot wiring must run BEFORE wireCollapsibleCards
-    // mutates the h2 (title lookup keys on its textContent). Idempotent.
+    grid.insertBefore(card, mountBefore);
     wireCardStatusDots();
+
+    if (cardCollapseState['claim-validation-card'] === false && !s.result && !s.inFlight && !s.readCount) {
+      setTimeout(function () { claimsEnsureRead('auto'); }, 0);
+    }
   }
+
+  // One row in TODAY'S row layout (D-329): claim number + the primary status
+  // chip + total billed on line 1; department · DOS on line 2; chevron.
+  function claimsListRow(c) {
+    var row = el('button');
+    row.type = 'button';
+    row.setAttribute('data-claim-id', c.claimId);
+    row.setAttribute('aria-label', 'Open claim ' + c.claimId);
+    css(row, {
+      display: 'flex', alignItems: 'center', gap: '12px', width: '100%',
+      textAlign: 'left', border: '1px solid ' + THEME.borderSoft, borderRadius: '8px',
+      padding: '10px 12px', background: '#fff', cursor: 'pointer', fontFamily: 'inherit',
+      transition: 'border-color 0.15s ease, box-shadow 0.15s ease',
+    });
+    row.addEventListener('mouseenter', function () {
+      row.style.borderColor = THEME.teal; row.style.boxShadow = '0 1px 6px rgba(15,23,42,0.08)';
+    });
+    row.addEventListener('mouseleave', function () {
+      row.style.borderColor = THEME.borderSoft; row.style.boxShadow = 'none';
+    });
+    row.addEventListener('click', function () { openClaimDetailModal(c.claimId); });
+
+    var info = el('div');
+    css(info, { display: 'flex', flexDirection: 'column', gap: '6px', flex: '1', minWidth: '0' });
+    var top = el('div');
+    css(top, { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' });
+    var id = el('span', null, c.claimId);
+    css(id, { fontFamily: THEME.mono, fontWeight: '700', fontSize: '13px', color: THEME.slate900 });
+    top.appendChild(id);
+    if (claimsPayerPresent(c.primaryPayer, false)) top.appendChild(claimsStatusChip(c.primaryPayer.status, 'Primary'));
+    var total = el('span', null, claimsMoney(c.totalBilled));
+    total.setAttribute('data-claim-total', '');
+    css(total, { fontWeight: '700', fontSize: '13px', color: THEME.slate900, marginLeft: 'auto' });
+    top.appendChild(total);
+    info.appendChild(top);
+
+    var sub = el('div', null, (c.departmentName || '—') + ' · DOS ' + fmtRunDate(c.serviceDate));
+    sub.setAttribute('data-claim-sub', '');
+    css(sub, { fontSize: '12px', color: THEME.slate500 });
+    info.appendChild(sub);
+
+    var chev = el('span', null, '›');
+    css(chev, { fontSize: '20px', color: THEME.slate500, lineHeight: '1', flex: '0 0 auto', alignSelf: 'center' });
+    row.appendChild(info); row.appendChild(chev);
+    return row;
+  }
+
+  // 7d (PM-77): the appointment detail's Claims value — every claim number
+  // athena links to the appointment (D-227), as links once the read is in.
+  function renderAppointmentClaimsCell(cell, claimIds) {
+    while (cell.firstChild) cell.removeChild(cell.firstChild);
+    if (!claimIds || !claimIds.length) { cell.textContent = '—'; return; }
+    var gate = claimsGate();
+    if (gate) {
+      var g = el('span', null, claimsGateText(gate));
+      g.setAttribute('data-claims-state', gate.key);
+      css(g, { color: THEME.slate500 });
+      cell.appendChild(g);
+      return;
+    }
+    var s = claimsState;
+    if (s.result && !s.result.ok) { cell.appendChild(claimsErrorBlock()); return; }
+    var wrap = el('div');
+    css(wrap, { display: 'flex', flexDirection: 'column', gap: '4px' });
+    var ids = el('div');
+    css(ids, { display: 'flex', flexWrap: 'wrap', gap: '4px 12px' });
+    var ready = !!(s.result && s.result.ok && !s.inFlight);
+    claimIds.forEach(function (cid) {
+      if (ready) {
+        var a = el('button', null, cid);
+        a.type = 'button';
+        a.setAttribute('data-appt-claim-link', cid);
+        a.setAttribute('aria-label', 'Open claim ' + cid);
+        css(a, {
+          background: 'none', border: 'none', padding: '0', cursor: 'pointer',
+          fontFamily: THEME.mono, fontSize: '13px', fontWeight: '600', color: THEME.navy, textDecoration: 'underline',
+        });
+        a.addEventListener('click', function () { openClaimDetailModal(cid); });
+        ids.appendChild(a);
+      } else {
+        var t = el('span', null, cid);
+        css(t, { fontFamily: THEME.mono, fontSize: '13px', color: THEME.slate900 });
+        ids.appendChild(t);
+      }
+    });
+    wrap.appendChild(ids);
+    if (s.inFlight) wrap.appendChild(claimsProgressNode(s.inFlight.phase));
+    cell.appendChild(wrap);
+  }
+
 
   // Maps each profile card (keyed by its heading) to its "Review" launcher.
   // Each card opens a streamlined Post Data modal scoped to that section;
@@ -10305,6 +15320,172 @@
     }, 700);
   }
 
+  // Step 3, LIVE: the same pending button ("Verifying…", disabled) and
+  // patient-switch abort as runHeaderActionCheck, around the server's live
+  // check. Only a verified outcome goes through the shared run (stamp, RTV,
+  // History, FrontRunner refresh) — a failed check is not a verification.
+  // Set by Run fresh check, read and cleared by the next run (gap 2).
+  var DEMO_CHECK_FORCE_NEXT = false;
+  function takeDemographicsForce() {
+    var f = DEMO_CHECK_FORCE_NEXT;
+    DEMO_CHECK_FORCE_NEXT = false;
+    return f;
+  }
+  // The live demographics run itself, shared by the Demographic Verification
+  // button and the Medicaid tab's step 1 dialog (V2's dialog runs the embed's
+  // own check, EmbedChecksContext.run). Resolves to the kept check, or null
+  // when the patient switched while it ran (nothing is kept then).
+  function liveDemographicsRun(forceRecheck) {
+    var runPatientId = currentAthenaContext && currentAthenaContext.patientId;
+    var pid = encodeURIComponent((currentPatient && currentPatient.id) || 'patient');
+    return fetch('/api/patient/' + pid + '/demographics-check', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(forceRecheck ? { forceRecheck: true } : {}) })
+      .then(function (r) { return r.json(); })
+      .then(function (body) { return body && body.outcome; }, function () { return null; })
+      .then(function (outcome) {
+        if (currentAthenaContext && currentAthenaContext.patientId !== runPatientId) return null;
+        var chk = recordLiveDemographicsOutcome(outcome);
+        // A recalled answer is an earlier stored check, not a new one: it
+        // adds no History row and moves no stamp (the platform's history
+        // lists stored checks; gap 2).
+        if (chk.result === 'verified' && !chk.recalled) {
+          runEligibilityCheck({ label: 'Demographics', services: ['demographics'] });
+        }
+        return chk;
+      });
+  }
+  function runLiveDemographicsCheck(ctx, btn, forceRecheck) {
+    if (!btn || btn.disabled) return;
+    var original = btn.textContent;
+    btn.disabled = true;
+    btn.classList.add('is-pending');
+    btn.textContent = 'Verifying\u2026';
+    liveDemographicsRun(forceRecheck).then(function (chk) {
+      btn.disabled = false;
+      btn.classList.remove('is-pending');
+      btn.textContent = original;
+      if (chk) ctx.demographicsChecked();
+    });
+  }
+
+  // Eligibility, LIVE (Craig 2026-12-07, gap 1: copy V2). The same pending
+  // button and patient-switch abort as the demographics lane, around the
+  // server's live check (POST /api/patient/:id/eligibility-check). The date
+  // of service is the picker's (ruled; V2's embed sends today). A check the
+  // platform ran (verified, not verified or failed) goes through the shared
+  // run — stamp, History, Checks tab; a recalled answer is an earlier stored
+  // check, so it adds no row and moves no stamp; not connected / not matched
+  // sent nothing and record nothing.
+  var ELIG_FORCE_NEXT = false;
+  function takeEligibilityForce() {
+    var f = ELIG_FORCE_NEXT;
+    ELIG_FORCE_NEXT = false;
+    return f;
+  }
+  // The live eligibility run itself, shared by Check Eligibility and the
+  // Medicaid tab's step 1 dialog. Resolves to the check, or null when the
+  // patient switched while it ran.
+  function liveEligibilityRun(forceRecheck) {
+    var runPatientId = currentAthenaContext && currentAthenaContext.patientId;
+    var dateOfService = ELIG_STORE.dateOfService || eligDefaultDateOfService();
+    var pid = encodeURIComponent((currentPatient && currentPatient.id) || 'patient');
+    var payload = { dateOfService: dateOfService };
+    if (forceRecheck) payload.forceRecheck = true;
+    return fetch('/api/patient/' + pid + '/eligibility-check', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload) })
+      .then(function (r) { return r.json(); })
+      .then(function (body) { return body && body.outcome; }, function () { return null; })
+      .then(function (outcome) {
+        if (currentAthenaContext && currentAthenaContext.patientId !== runPatientId) return null;
+        var chk = liveEligibilityCheck(outcome, dateOfService);
+        var ran = chk.result === 'active' || chk.result === 'not_verified' || chk.result === 'failed';
+        if (ran && !chk.recalled) {
+          ELIG_STORE.liveTpl = chk;
+          runEligibilityCheck({ label: 'Eligibility', services: ['eligibility'] });
+          ELIG_STORE.liveTpl = null;
+        } else {
+          ELIG_STORE.lastRun = chk;
+        }
+        return chk;
+      });
+  }
+  function runLiveEligibilityCheck(ctx, btn, forceRecheck) {
+    if (!btn || btn.disabled) return;
+    var original = btn.textContent;
+    btn.disabled = true;
+    btn.classList.add('is-pending');
+    btn.textContent = 'Checking\u2026';
+    liveEligibilityRun(forceRecheck).then(function (chk) {
+      btn.disabled = false;
+      btn.classList.remove('is-pending');
+      btn.textContent = original;
+      if (chk) ctx.eligibilityChecked();
+    });
+  }
+
+  // The Medicaid tab's step 1 checks (Craig 2026-12-07: copy V2). V2's
+  // dialog runs the embed's own check and reports it in V2's words
+  // (MedicaidRenewalStepOne.tsx, CheckDialog); here it runs the same check
+  // the header buttons run, through the same path (live, or the sample
+  // run). Resolves to { ok, text, coverage } or null when the patient
+  // switched while it ran. No patient values in the text.
+  function stepOneCheckRun(kind) {
+    var runPatientId = currentAthenaContext && currentAthenaContext.patientId;
+    var switched = function () { return !!(currentAthenaContext && currentAthenaContext.patientId !== runPatientId); };
+    if (kind === 'demographics') {
+      var demo = DEMO_CHECK_STORE.mode === 'live'
+        ? liveDemographicsRun(false)
+        : new Promise(function (resolve) {
+          // The sample run keeps the header button's short pending beat.
+          setTimeout(function () {
+            if (switched()) { resolve(null); return; }
+            var outcome = recordDemographicsCheck(false);
+            if (!outcome || (outcome.result === 'verified' && !outcome.recalled)) {
+              runEligibilityCheck({ label: 'Demographics', services: ['demographics'] });
+            }
+            resolve(outcome || { result: checkResult('demographics') === 'pass' ? 'verified' : 'failed',
+              failureCode: null, supportReference: null });
+          }, 700);
+        });
+      return demo.then(function (chk) {
+        if (!chk) return null;
+        if (chk.result === 'verified') return { ok: true, coverage: null };
+        var msg = demographicsOutcomeMessage(chk);
+        return { ok: false, text: msg ? msg.text : 'Demographics not verified \u2014 the check couldn\u2019t be completed.' };
+      });
+    }
+    var elig = ELIG_STORE.mode === 'live'
+      ? liveEligibilityRun(false)
+      : new Promise(function (resolve) {
+        setTimeout(function () {
+          if (switched()) { resolve(null); return; }
+          runEligibilityCheck({ label: 'Eligibility', services: ['eligibility'] });
+          resolve(ELIG_STORE.lastRun || { result: checkResult('eligibility') === 'pass' ? 'active' : 'failed' });
+        }, 700);
+      });
+    return elig.then(function (chk) {
+      if (!chk) return null;
+      var lead = 'Eligibility not verified \u2014 ';
+      if (chk.result === 'not_connected') return { ok: false, text: lead + 'real-time eligibility isn\u2019t connected in this environment.' };
+      if (chk.result === 'not_matched') {
+        return { ok: false, text: lead + (chk.reason === 'no_mrn'
+          ? 'NextGen has no medical record number on file for this patient, so real-time verification can\'t be run.'
+          : 'No FRHC patient matched this medical record number for this client.') };
+      }
+      var refText = chk.supportReference ? ' Reference ' + chk.supportReference + '.' : '';
+      if (chk.result === 'failed' || (!chk.live && checkResult('eligibility') !== 'pass')) {
+        if (chk.failureCode) {
+          var copy = eligFailureCopy(chk.failureCode);
+          return { ok: false, text: copy.title + ': ' + copy.message + refText };
+        }
+        var why = (CHECKS.eligibility && CHECKS.eligibility.detail) || 'the check did not pass';
+        return { ok: false, text: lead + why + '.' + refText };
+      }
+      var coverage = chk.response && typeof chk.response.coverageStatus === 'string' ? chk.response.coverageStatus.trim() : '';
+      return { ok: true, coverage: coverage || null };
+    });
+  }
+
   var CARD_WORKFLOWS = {
     Demographics: function () {
       openScopedPostModal(function (p) {
@@ -10317,21 +15498,16 @@
           headerNote: function () {
             return 'Demographics last verified ' + checkStamp('demographics');
           },
-          comparisonTabs: [{
-            key: 'demographic',
-            label: 'Demographic',
-            defs: buildDemographicOnlyDefs(p).concat(buildContactDefs(p)),
-          }],
+          // M2 (2026-12-05): the ONE Demographic tab definition, shared with
+          // the full Post Data modal. It posts from its own review step; the
+          // demographics re-verify stamp chains when the modal closes after a
+          // post that saved anything (as the 26D completion did before).
+          comparisonTabs: [m2DemographicTabDef(p, {
+            onPostComplete: function () {
+              markDemographicsReverified();
+            },
+          })],
           initialTab: 'demographic',
-          // 26D (reworks the 10C-fix): the footer Submit now runs the SHARED
-          // async three-phase posting flow; the demographics re-verify stamp
-          // chains at COMPLETION (fired on Done/close alongside the Step-13
-          // notify) via the SAME complete operation the header shortcut uses.
-          // Scoped per-instance HERE so the other modals that share
-          // openScopedPostModal/buildPostModalImpl are NOT affected.
-          onPostComplete: function () {
-            markDemographicsReverified();
-          },
           headerActions: [
             {
               // R-18 resolve action: confirms demographics are current, stamping
@@ -10351,9 +15527,31 @@
               // Future live-call site for FrontRunner's demographic verification API.
               label: 'Demographic Verification',
               message: 'Demographic verification in progress. FrontRunner data will refresh once complete.',
+              // Demographic verification step 1: the action Try again re-runs.
+              isDemographicsCheck: true,
               onClick: function (ctx, btn) {
+                // The running copy, unchanged (also set by the click handler
+                // from `message`; set here too so Try again shows it).
+                ctx.showActionMessage('Demographic verification in progress. FrontRunner data will refresh once complete.');
+                var forceRecheck = takeDemographicsForce();
+                if (DEMO_CHECK_STORE.mode === 'live') {
+                  runLiveDemographicsCheck(ctx, btn, forceRecheck);
+                  return;
+                }
                 runHeaderActionCheck(btn, 'Verifying\u2026', function () {
-                  runEligibilityCheck({ label: 'Demographics', services: ['demographics'] });
+                  // Craig 2026-12-06: a failed check is not a verification.
+                  // Only a verified outcome goes through the shared run (the
+                  // demographics stamp, the RTV status, the History row, the
+                  // FrontRunner refresh); a failed one leaves them all as
+                  // they were \u2014 the platform lists only successful checks
+                  // (EmbedVerificationHistory, PersonDemographicChecks with
+                  // Successful true or NULL).
+                  var outcome = recordDemographicsCheck(forceRecheck);
+                  if (!outcome || (outcome.result === 'verified' && !outcome.recalled)) {
+                    runEligibilityCheck({ label: 'Demographics', services: ['demographics'] });
+                  }
+                  // Then the run's outcome in the message line (spec 4.1).
+                  ctx.demographicsChecked();
                 });
               },
             },
@@ -10365,18 +15563,31 @@
       openScopedPostModal(function (p) {
         var primaryDefs = buildInsuranceDefs(p, 'primary');
         var secondaryDefs = buildInsuranceDefs(p, 'secondary');
+        function noteHook(rank) {
+          return function (panel) { panel.appendChild(buildPolicyNoteLine(athenaPolicyNote(p, rank))); };
+        }
         return {
           title: 'Insurance Data',
           sub: identitySubLine(p),
           comparisonTabs: [
-            { key: 'primary', label: 'Primary Insurance', defs: primaryDefs, payer: (p.insurance && p.insurance.primary && p.insurance.primary.payer) || null },
-            { key: 'secondary', label: 'Secondary Insurance', defs: secondaryDefs, payer: (p.insurance && p.insurance.secondary && p.insurance.secondary.payer) || null },
-            // 26B: restored (pre-26A shape) — insurance review + applying the
-            // updates to appointments, one scoped surface (shared 25D engine).
-            buildAppointmentsPostTabDef(),
-          ],
+            // Tab payer (2026-11-14): FrontRunner's payer, else athena's plan
+            // display name — payer name is no longer read from athena (C-04).
+            { key: 'primary', label: 'Primary Insurance', defs: primaryDefs, payer: insurancePolicyName(p, 'primary'), afterRows: noteHook('primary') },
+            { key: 'secondary', label: 'Secondary Insurance', defs: secondaryDefs, payer: insurancePolicyName(p, 'secondary'), afterRows: noteHook('secondary') },
+          ].concat(p.insurance && p.insurance.tertiary ? [
+            { key: 'tertiary', label: 'Tertiary Insurance', defs: buildInsuranceDefs(p, 'tertiary'), payer: insurancePolicyName(p, 'tertiary'), afterRows: noteHook('tertiary') },
+          ] : []).concat([
+            // 2026-11-14 (D-181): the Appointments tab is REMOVED — appointment
+            // changes go through Change insurance order (header). Item 4
+            // (2026-12-04): the read-only Case policies tab, with a count.
+            buildCasePoliciesTabDef(p),
+            // Eligibility handoff 2026-12-05 (step 7): the read-only Checks
+            // tab, after Case policies and in its style.
+            buildChecksTabDef(),
+          ]),
           initialTab: 'primary',
           removableInsurance: true,
+          changeInsuranceOrder: true,
           // Per-tab posting (Craig, 2026-08-19): each rank posts from its own
           // tab — each is its own athena PUT anyway, and the modal-wide Submit
           // silently posted BOTH ranks' default-armed deltas when the user was
@@ -10401,11 +15612,35 @@
               // insuranceDiscovered is false; passes after discovery), and a Step-20
               // eligibility run flips the Insurance card accumulators to verified.
               label: 'Check Eligibility',
-              message: 'Eligibility check in progress. FrontRunner insurance data will refresh once complete.',
-              onClick: function (ctx, btn) {
-                runHeaderActionCheck(btn, 'Checking\u2026', function () {
-                  runEligibilityCheck({ label: 'Eligibility', services: ['eligibility'] });
-                });
+              // Step 6: marks this as the action "Try again" re-runs.
+              isEligibilityCheck: true,
+              // Item 6: no static message — the line shows "Checking
+              // eligibility…" and then the check's outcome (D-221).
+              onClick: function (ctx, btn, opts) {
+                function go() {
+                  ctx.showActionMessage('Checking eligibility\u2026');
+                  // Craig 2026-12-07 (eligibility gap 1, copy V2): outside
+                  // the sales demo the check is the platform's own.
+                  var forceRecheck = takeEligibilityForce();
+                  if (ELIG_STORE.mode === 'live') {
+                    runLiveEligibilityCheck(ctx, btn, forceRecheck);
+                    return;
+                  }
+                  runHeaderActionCheck(btn, 'Checking\u2026', function () {
+                    runEligibilityCheck({ label: 'Eligibility', services: ['eligibility'] });
+                    ctx.eligibilityChecked();
+                  });
+                }
+                // Craig 2026-12-05 (R5 Q2): ST-D1 ruling ⑤ / PM-50 D-16 apply
+                // here too — a re-run within 30 days asks first; Cancel runs
+                // nothing (D-80). Try again (opts.skipConfirm) never asks.
+                var prompt = opts && opts.skipConfirm ? null : meteredRerunPrompt('eligibility');
+                if (!prompt) { go(); return; }
+                ctx.showActionMessage(prompt, [
+                  { label: 'Run again', className: 'elig-rerun-go', variant: 'filled', onClick: go },
+                  { label: 'Cancel', className: 'elig-rerun-cancel', variant: 'outlined',
+                    onClick: function () { ctx.showActionMessage(''); } },
+                ]);
               },
             },
             {
@@ -10415,14 +15650,45 @@
               // it already uses on the readiness panel. Its completion applies
               // the included eligibility data too (A-C1 — no chained re-run).
               label: 'Run Discovery',
-              message: 'Discovery in progress. FrontRunner insurance data will refresh once complete.',
+              // Insurance Discovery handoff, step 2 (Craig 2026-12-06, items 1,
+              // 5, 7): no fixed `message` — the shared handler would write it
+              // AFTER this click and hide the guard. The click sets the line
+              // itself: the active-coverage guard first when FrontRunner has
+              // active coverage, else today's in-progress wording.
               onClick: function (ctx, btn) {
-                runInsuranceDiscovery(btn);
+                function go() {
+                  ctx.showActionMessage(DISCOVERY_IN_PROGRESS_TEXT);
+                  var seq = ctx.actionMessageSeq();
+                  runInsuranceDiscovery(btn, function (last) {
+                    // U2: a found policy changed FrontRunner's values — rebuild
+                    // those tabs from the refreshed profile before counting.
+                    var run = DISC_STORE.run;
+                    var after = last.kind === 'found' && run && run.frontRunnerAfterRun;
+                    if (after) {
+                      Object.keys(after).forEach(function (rank) {
+                        ctx.refreshComparisonTab(rank, buildInsuranceDefs(currentPatient, rank));
+                      });
+                    }
+                    // Another action replaced "Discovery in progress…" while
+                    // the refresh settled: its message stays.
+                    if (ctx.actionMessageSeq() !== seq) return;
+                    ctx.discoveryFinished(last);
+                  });
+                }
+                if (btn && btn.disabled) return;
+                if (!frontRunnerHasActiveCoverage(currentPatient)) { go(); return; }
+                ctx.showActionMessage(DISCOVERY_GUARD_TEXT, [
+                  { label: 'Run anyway', className: 'disc-guard-run', variant: 'filled', onClick: go },
+                  // Cancel runs and records nothing (item 7).
+                  { label: 'Cancel', className: 'disc-guard-cancel', variant: 'outlined',
+                    onClick: function () { ctx.showActionMessage(''); } },
+                ]);
               },
             },
           ],
-          // STEP 31: the "Insurance Order (COB)" swap control that sat above the
-          // tabs (bodyTop) was removed — see the product decision of record near
+          // STEP 31's removed "Insurance Order (COB)" control returns as Change
+          // insurance order (the header button that changeInsuranceOrder: true
+          // adds; D-36) — see the note near
           // buildPostModalImpl and CHANGE-JOURNAL.md.
         };
       });
@@ -10432,6 +15698,1963 @@
     // the Balance card was superseded by Good Faith Estimates (no h2 matches
     // this key, so wireCards never wired it).
   };
+
+  // ==== Eligibility checks and the Stored eligibility response panel ========
+  // Handoff "Eligibility results and the Stored Eligibility Response panel"
+  // (2026-12-04), spec 1.2 / 4.2. MOCK DATA ONLY: the checks and their stored
+  // responses come from the patient envelope's `eligibility` block
+  // (lib/eligibility-checks-mock.js) — synthetic values, no platform call.
+  //
+  // ELIG_STORE is the one list of eligibility checks for the patient on
+  // screen: the checks FrontRunner has on file (seeded from the envelope) plus
+  // every eligibility run of this session, newest first. It is seeded once per
+  // patient — the refresh that follows every run re-reads the envelope and
+  // must not drop the session's runs — and a different patient reseeds it.
+  var ELIG_STORE = { key: null, checks: [], run: null, runOutcome: null, lastRun: null, seq: 0 };
+
+  // ---- Demographic verification outcome (handoff 2026-12-06, step 1) -------
+  // The outcome of the Demographic Data modal's Demographic Verification run,
+  // shown in the modal's message line (spec 4.1). Shape follows the platform:
+  //   · the check is checkDemographicsExternal ({Status, ErrorMessage, data});
+  //     the vendor's answer is data.DemographicResponse (frhc-platform
+  //     origin/development 0cd5e295e, applications/hasura/metadata/
+  //     actions.graphql DemographicCheckOutput).
+  //   · fieldsChecked / differences are NOT returned — the website derives
+  //     them (website/client/src/shared/lib/demographics-check-response.ts
+  //     buildDemographicsDiffRows): six fields, First Name, Last Name, Date of
+  //     Birth, Gender, Address, Phone (SSN deliberately excluded); a field
+  //     counts only when the vendor returned a value; compared trimmed and
+  //     case-insensitive (Craig 2026-12-06, item 4). Confirmed (Craig
+  //     2026-12-06): the embed derives the counts from the vendor's answer
+  //     the same way; no platform change is asked for.
+  //   · a failure is a GraphQL error with extensions.code from the platform's
+  //     vocabulary (applications/services/external-demographic-service/app/
+  //     failure_contract.py) and extensions.details.correlation_id, shown as
+  //     the support reference.
+  var DEMO_CHECK_FIELDS = [
+    { key: 'firstName', label: 'First Name' },
+    { key: 'lastName', label: 'Last Name' },
+    { key: 'dateOfBirth', label: 'Date of Birth' },
+    { key: 'gender', label: 'Gender' },
+    { key: 'address', label: 'Address' },
+    { key: 'phone', label: 'Phone' },
+  ];
+  // Platform failure codes → the message line (spec 4.1; Craig 2026-12-06,
+  // item 5). credentials_not_configured is the spec's "not set up" state;
+  // the retryable upstream faults are "couldn't be completed" (Try again);
+  // every definitive refusal shows the platform's own sentence, verbatim
+  // from failure_contract.py, with no Try again (copy confirmed by Craig
+  // 2026-12-06; the spec has none for them). Any other code is treated as
+  // couldn't be completed.
+  var DEMO_CHECK_NOT_SET_UP = 'credentials_not_configured';
+  var DEMO_CHECK_RETRYABLE = {
+    upstream_timeout: true, upstream_fault: true, upstream_unavailable: true,
+    demographics_internal_error: true, client_configuration_unavailable: true,
+  };
+  var DEMO_CHECK_REFUSALS = {
+    credentials_rejected: 'This check could not run because the data source rejected the access configured for this client account.',
+    client_setup_incomplete: 'This check could not run because this client account is not fully set up.',
+    no_record_found: 'No record was found matching this search.',
+    address_unresolved: 'This check needs a complete address. Complete the patient address, configure a state address or an ALL address for this client, or complete the client’s company address.',
+    incomplete_name: 'This check needs both a first and last name.',
+    patient_under_18: 'Demographic checks are not available for patients under 18 years old.',
+    invalid_client: 'The client could not be identified.',
+    invalid_username: 'The requesting user could not be identified.',
+    // The refusals in front of the vendor call (Craig 2026-12-06, gap 1:
+    // final, in the platform's words). The role gate has no
+    // failure_contract.py sentence, so its copy is the platform catalogue's
+    // (website shared/lib/service-status.ts, canRetry false); the module
+    // sentence is module_gate.py's; the allowance sentence is
+    // billing_gate.py's, which the live lane passes through as
+    // platformMessage (the allowance is in it) — this is the fallback.
+    insufficient_role: 'Your account doesn\u2019t hold the Real-Time Demographics role for the client this check ran under. Ask an administrator to grant it, or run the check from an account that has it.',
+    module_inactive: 'The "Demographics" module is not active for this organization.',
+    freemium_transaction_exhausted: 'Your free monthly allowance of Demographics Verification transactions is used up. Upgrade to continue.',
+  };
+
+  // Step 3 (Craig 2026-12-06: copy V2): payload.demographicsCheck.mode says
+  // where a run's outcome comes from —
+  //   · 'demo': the SALES DEMO (server DEMOGRAPHICS_CHECK_DEMO=1) — the
+  //     mock's outcomes (lib/demographics-checks-mock.js, synthetic;
+  //     ?patientId=demo-… picks a scenario); no vendor is called
+  //   · 'live': the server runs the platform's check
+  //     (POST /api/patient/:id/demographics-check, lib/demographics-check-
+  //     live.js) and answers with its outcome
+  // It replaces step 1's temporary client sample and ?demoCheck= switch.
+  var DEMO_CHECK_STORE = { key: null, mode: null, run: null, runOutcome: null, forcedRuns: 0, lastRun: null };
+  function seedDemographicsCheckStore(payload) {
+    var key = String((payload && payload.requestedPatientId) || (payload && payload.patient && payload.patient.id) || '');
+    if (DEMO_CHECK_STORE.key === key) return;
+    var d = (payload && payload.demographicsCheck) || null;
+    DEMO_CHECK_STORE = {
+      key: key,
+      mode: (d && d.mode) || null,
+      run: (d && d.run) || null,
+      runOutcome: (d && d.runOutcome) || null,
+      forcedRuns: 0,
+      lastRun: null,
+    };
+  }
+  // The six fields as the record on file holds them — the same derivation
+  // the mock uses for a matching answer.
+  function demographicsOnFile(p) {
+    var name = (p && p.name) || {};
+    var contact = (p && p.contact) || {};
+    var a = (p && p.address) || null;
+    return {
+      firstName: name.first || '',
+      lastName: name.last || '',
+      dateOfBirth: (p && p.dateOfBirth) || '',
+      gender: (p && p.sex) || '',
+      address: a ? [a.line1, a.line2, a.city, a.state, a.postalCode].filter(Boolean).join(', ') : '',
+      phone: contact.mobilePhone || contact.homePhone || '',
+    };
+  }
+  // The website's derivation (buildDemographicsDiffRows): a field is checked
+  // only when the vendor returned a value; it differs when the trimmed,
+  // lower-cased values differ. SSN is never compared.
+  function deriveDemographicsResult(returned, onFile) {
+    var checked = 0;
+    var differences = [];
+    DEMO_CHECK_FIELDS.forEach(function (f) {
+      var r = returned && returned[f.key];
+      if (r === undefined || r === null || r === '') return;
+      checked += 1;
+      var o = (onFile && onFile[f.key]) || '';
+      if (String(o).trim().toLowerCase() !== String(r).trim().toLowerCase()) {
+        differences.push({ key: f.key, label: f.label, onFile: o || '\u2014', returned: String(r) });
+      }
+    });
+    return { fieldsChecked: checked, differences: differences };
+  }
+  // Keeps the outcome of the run that just finished, or null when no
+  // outcome was served (the line then stays as it is — nothing invented).
+  function recordDemographicsCheck(forceRecheck) {
+    var ro = DEMO_CHECK_STORE.runOutcome;
+    var run = DEMO_CHECK_STORE.run;
+    DEMO_CHECK_STORE.lastRun = null;
+    if (!ro || !run) return null;
+    var key = ro.times != null && DEMO_CHECK_STORE.forcedRuns >= ro.times ? (ro.then || null) : ro.outcome;
+    // Run fresh check bypasses the recall (gap 2, copy V2).
+    if (forceRecheck && ro.fresh) key = ro.fresh;
+    DEMO_CHECK_STORE.forcedRuns += 1;
+    var tpl = key ? run[key] : null;
+    if (!tpl) return null;
+    var chk = { checkedAt: new Date().toISOString(), result: tpl.result };
+    if (tpl.result === 'verified') {
+      var derived = deriveDemographicsResult(tpl.returned, demographicsOnFile(currentPatient));
+      chk.fieldsChecked = derived.fieldsChecked;
+      chk.differences = derived.differences;
+      // A recalled answer keeps the time the recalled check really ran.
+      chk.recalled = tpl.recalled === true;
+      if (chk.recalled && tpl.checkedAt) chk.checkedAt = tpl.checkedAt;
+    } else {
+      chk.failureCode = tpl.failureCode || null;
+      chk.supportReference = tpl.supportReference || null;
+      chk.platformMessage = tpl.platformMessage || null;
+    }
+    DEMO_CHECK_STORE.lastRun = chk;
+    return chk;
+  }
+  // Keeps a LIVE run's outcome (the server's answer). A verified check is
+  // derived against the canonical record the platform compared it with
+  // (outcome.onFile), as the website does.
+  function recordLiveDemographicsOutcome(o) {
+    var chk = null;
+    if (o && o.result === 'verified') {
+      var derived = deriveDemographicsResult(o.returned, o.onFile);
+      chk = { checkedAt: o.checkedAt || new Date().toISOString(), result: 'verified', recalled: !!o.recalled,
+        fieldsChecked: derived.fieldsChecked, differences: derived.differences };
+    } else if (o && o.result === 'failed') {
+      chk = { checkedAt: new Date().toISOString(), result: 'failed', failureCode: o.failureCode || null, supportReference: o.supportReference || null,
+        vendorMessage: o.vendorMessage || null, platformMessage: o.platformMessage || null };
+    } else if (o && (o.result === 'not_connected' || o.result === 'not_matched')) {
+      chk = { checkedAt: new Date().toISOString(), result: o.result, reason: o.reason || null };
+    } else {
+      chk = { checkedAt: new Date().toISOString(), result: 'failed', failureCode: 'demographics_internal_error', supportReference: null };
+    }
+    DEMO_CHECK_STORE.lastRun = chk;
+    return chk;
+  }
+  // The message line for one run (spec 4.1). No patient values, ever.
+  // Returns { text, kind: 'verified' | 'retry' | 'final' } or null.
+  // V2's recall note (frhc-platform website shared/components/
+  // RecalledCheckNote.tsx, recalledCheckMessage): "Recalled from <MMM d,
+  // yyyy 'at' h:mm a> — no new demographics call was made", or "an earlier
+  // check" when the time is missing — never an invented date.
+  function demographicsRecallNote(checkedAt) {
+    return recalledCheckNote(checkedAt, 'demographics');
+  }
+  // recalledCheckMessage for a category ('demographics' | 'eligibility').
+  function recalledCheckNote(checkedAt, category) {
+    var d = checkedAt ? new Date(checkedAt) : null;
+    var when = 'an earlier check';
+    if (d && !isNaN(d.getTime())) {
+      when = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) + ' at ' +
+        d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+    }
+    return 'Recalled from ' + when + ' \u2014 no new ' + category + ' call was made';
+  }
+  function demographicsOutcomeMessage(run) {
+    if (!run) return null;
+    var lead = 'Demographics not verified — ';
+    if (run.result === 'verified') {
+      var n = run.fieldsChecked;
+      var d = (run.differences || []).length;
+      var verifiedText = 'Demographics verified — ' + n + (n === 1 ? ' field' : ' fields') + ' checked, ' +
+          (d ? d + (d === 1 ? ' difference.' : ' differences.') : 'no differences.');
+      // The recall note, V2's words (shared/components/RecalledCheckNote.tsx).
+      if (run.recalled) verifiedText += ' ' + demographicsRecallNote(run.checkedAt);
+      return { kind: 'verified', recalled: !!run.recalled, text: verifiedText };
+    }
+    // Live only, nothing was sent to the vendor. Not connected has no
+    // platform equivalent (V2 is always connected) — prototype copy. The two
+    // unmatched cases are V2's own sentences, verbatim (Craig 2026-12-06,
+    // "match the platform"): athena-embed/components/RtvPanel.tsx.
+    if (run.result === 'not_connected') {
+      return { kind: 'final', text: lead + 'demographic verification isn\u2019t connected in this environment.' };
+    }
+    if (run.result === 'not_matched') {
+      return {
+        kind: 'final',
+        text: lead + (run.reason === 'no_mrn'
+          ? 'NextGen has no medical record number on file for this patient, so real-time verification can\'t be run.'
+          : 'No FRHC patient matched this medical record number for this client.'),
+      };
+    }
+    // Live: the check answered with a failing Status — the vendor's own
+    // message, as the portal shows it (Craig 2026-12-06). No Try again.
+    if (run.failureCode === 'vendor_message' && run.vendorMessage) {
+      return { kind: 'final', text: lead + run.vendorMessage };
+    }
+    var ref = run.supportReference || null;
+    if (run.failureCode === DEMO_CHECK_NOT_SET_UP) {
+      return {
+        kind: 'final',
+        text: lead + 'data-source access isn’t set up for this client. Contact support' +
+          (ref ? ' (reference ' + ref + ').' : '.'),
+      };
+    }
+    if (run.failureCode === 'freemium_transaction_exhausted' && run.platformMessage) {
+      return { kind: 'final', text: lead + run.platformMessage };
+    }
+    if (Object.prototype.hasOwnProperty.call(DEMO_CHECK_REFUSALS, run.failureCode)) {
+      return { kind: 'final', text: lead + DEMO_CHECK_REFUSALS[run.failureCode] };
+    }
+    return {
+      kind: 'retry',
+      text: lead + 'the check couldn’t be completed.' + (ref ? ' Reference ' + ref + '.' : ''),
+    };
+  }
+
+  // The platform's failure catalogue for the codes the mock simulates
+  // (frhc-platform website shared/lib/service-status.ts at origin/staging
+  // fd94ceff2d; Craig 2026-12-05, R5 Q3: match the platform). Any other code
+  // takes the catalogue's generic "Temporarily unavailable" bucket.
+  // Craig 2026-12-07 (eligibility gap 1, copy V2): the WHOLE catalogue, as
+  // the live lane can return any of its codes — copied from frhc-platform
+  // website/client/src/shared/lib/service-status.ts ELIGIBILITY_FAILURES
+  // (origin/development 0cd5e295e).
+  var ELIG_FAILURE_COPY = {
+    SUBSCRIBER_NOT_FOUND: { title: "Payer could not find this member", message: "The payer has no record matching the details we sent. Check the member ID, name and date of birth on the patient's insurance record against their card, then run the check again.", canRetry: false },
+    SUBSCRIBER_INFO_MISMATCH: { title: "Patient details don't match the payer's records", message: "Check the member ID, name, date of birth and gender on the patient's insurance record against their card, then run the check again.", canRetry: false },
+    PROVIDER_NOT_ELIGIBLE: { title: "Payer did not accept the provider", message: "Either the provider identifiers are wrong or this provider is not eligible to enquire for this member. Ask an administrator to check the billing entity's NPI and taxonomy in client configuration.", canRetry: false },
+    DATE_OF_SERVICE_INVALID: { title: "Payer won't answer for that date", message: "The date of service is outside the window this payer answers for. Run the check nearer to the date of service, or check that the date is right.", canRetry: false },
+    REQUIRED_DATA_MISSING: { title: "Payer needs more information", message: "This patient's record is missing something the payer requires. Complete their demographics and insurance details, then run the check again.", canRetry: false },
+    AUTHORIZATION_REQUIRED: { title: "Payer requires authorization", message: "The payer restricts who may look this member up. That is usually an enrolment or credentialing gap with the payer, not something on the patient's record \u2014 contact support with the reference below.", canRetry: false },
+    PAYER_REJECTED: { title: "Payer rejected the request", message: "The payer answered but would not return benefits. Review the patient's insurance details, then run the check again or contact support with the reference below.", canRetry: true },
+    PAYER_TIMEOUT: { title: "Payer didn't respond in time", message: "This is usually temporary. Run the check again in a moment.", canRetry: true },
+    PAYER_UNAVAILABLE: { title: "Can't reach the payer", message: "Either we couldn't get through to this payer or they reported they are temporarily unable to respond. The problem has been logged. Run the check again in a moment.", canRetry: true },
+    UNKNOWN_PLUGIN_NAME: { title: "Eligibility check couldn't be completed", message: "An error has occurred while checking eligibility.", canRetry: false },
+    PAYER_NOT_CONFIGURED: { title: "Payer not set up for real-time eligibility", message: "There is no working connection to this payer yet. Contact support to have it configured.", canRetry: false },
+    PAYER_INACTIVE: { title: "Payer switched off for real-time eligibility", message: "This payer is currently switched off for real-time eligibility, so no check was sent. Contact support if you expected it to be available.", canRetry: false },
+    REQUEST_INVALID: { title: "Couldn't build a valid request", message: "The patient's record doesn't yet contain everything the payer needs. Check their demographics, insurance and provider details, then run the check again.", canRetry: false },
+    staff_trail_unavailable: { title: "Action not carried out", message: "This action was not carried out because the audit record of it could not be saved. Try again shortly, or contact support.", canRetry: true },
+    RATE_LIMITED: { title: "Too many checks at once", message: "Wait a moment and run the check again.", canRetry: true },
+    COVERAGE_NOT_ACTIVE: { title: "No active coverage", message: "The payer found this member and reports no active coverage for the date of service. Running the check again will return the same answer \u2014 ask the patient for another insurance card, or start the self-pay or financial-assistance path.", canRetry: false },
+    COVERAGE_NOT_CONFIRMED: { title: "Coverage not confirmed", message: "The payer replied but did not confirm coverage for this patient. Review the patient's insurance details, then run the check again or contact support with the reference below.", canRetry: true },
+    // The one title kept as the prototype already had it (curly apostrophe).
+    ELIGIBILITY_FAILED: { title: "Eligibility check couldn\u2019t be completed", message: "Something went wrong and the problem has been logged for us to look at. Try again shortly, or contact support with the reference below.", canRetry: true },
+    PATIENT_NO_INSURANCE: { title: "No insurance on file", message: "This patient has no active coverage for the date of service. Add or reactivate a coverage record, then run the check again.", canRetry: false },
+    PATIENT_INSURANCE_INCOMPLETE: { title: "Coverage record is incomplete", message: "The coverage record is missing details the payer needs \u2014 usually the member ID or the payer link. Complete it, then run the check again.", canRetry: false },
+    PATIENT_DEMOGRAPHICS_INCOMPLETE: { title: "More patient information needed", message: "This patient's profile is missing name, date of birth or gender. Complete it, then run the check again.", canRetry: false },
+    function_access_denied: { title: "Read-only access", message: "Your account is not permitted to run eligibility checks for this client. Ask an administrator to grant you write access to eligibility.", canRetry: false },
+    CLIENT_PROVIDER_NPI_MISSING: { title: "No provider NPI configured", message: "We can't identify the provider to the payer. Set a default billing entity NPI in client configuration, then run the check again.", canRetry: false },
+    REQUESTER_UNIDENTIFIED: { title: "We couldn't confirm who is running this check", message: "Sign out and back in, then run the check again. If this keeps happening, contact support with the reference below.", canRetry: false },
+    SEARCH_ONLY_NOT_OFFERED: { title: "Edited search details aren't available to your account", message: "Your account can run this patient's eligibility check, but not with edited search details. Clear the edits, then run the check again.", canRetry: false },
+    SEARCH_ONLY_BIRTH_DATE_MISMATCH: { title: "Date of birth must match the patient's record", message: "A check with edited search details must use the date of birth on this patient's record. If the record is wrong, correct it first, then run the check again.", canRetry: false },
+  };
+  function eligFailureCopy(code) {
+    return ELIG_FAILURE_COPY[code] || {
+      title: 'Temporarily unavailable',
+      message: "We couldn't complete the eligibility check just now, and the problem has been logged for us to look at. Try again shortly.",
+      canRetry: true,
+    };
+  }
+
+  // Craig 2026-12-05 (R5 Q5f): name the policy a check ran against
+  // ("Primary · <carrier>"), in the panel header and the Checks tab.
+  function eligPolicyLabel(chk) {
+    // A live check names the FrontRunner policy it was pinned to (V2's
+    // label); with none pinned, the platform chose the policy.
+    if (chk && chk.live) return chk.coverageLabel || 'Policy chosen by FrontRunner';
+    var rank = (chk && chk.policyRank) || 'primary';
+    // A row made under another policy carries that policy's carrier.
+    var carrier = (chk && chk.carrier) || (ELIG_STORE.policy && ELIG_STORE.policy.payer);
+    return rank.charAt(0).toUpperCase() + rank.slice(1) + (carrier ? ' \u00B7 ' + carrier : '');
+  }
+
+  // Craig 2026-12-05 (R5 Q5a/Q5e): the date of service defaults to the
+  // patient's next appointment (today or later), else today.
+  function eligDefaultDateOfService() {
+    var next = upcomingAppointments()[0];
+    return (next && next.date) || rtvToday();
+  }
+  function seedEligibilityStore(payload) {
+    var key = String((payload && payload.requestedPatientId) || (payload && payload.patient && payload.patient.id) || '');
+    if (ELIG_STORE.key === key) return;
+    var e = (payload && payload.eligibility) || null;
+    var live = !!(e && e.mode === 'live');
+    ELIG_STORE = {
+      key: key,
+      // Craig 2026-12-07: 'live' — Check Eligibility runs the platform's
+      // check; 'demo' (the sales demo) — every outcome from the mock.
+      mode: (e && e.mode) || null,
+      // In live mode the checks on file are still sample rows, and say so.
+      checks: e && Array.isArray(e.checks) ? e.checks.map(function (c) {
+        return live ? Object.assign({}, c, { sample: true }) : c;
+      }) : [],
+      visitVerifications: e && Array.isArray(e.visitVerifications) ? e.visitVerifications.slice() : [],
+      run: (e && e.run) || null,
+      runOutcome: (e && e.runOutcome) || null,
+      policy: (e && e.policy) || null,
+      dateOfService: null,
+      runOutcomeKey: null,
+      forcedRuns: 0,
+      forcedDetail: null,
+      liveTpl: null,
+      lastRun: null,
+      seq: 0,
+    };
+  }
+  // Craig 2026-12-07 (gap 1): a live outcome as a check. Headline fields
+  // only — no raw 270/271, no subscriber, no technical detail (the server
+  // never passes them on). result: 'active' (verified) | 'not_verified' |
+  // 'failed' | 'not_connected' | 'not_matched'.
+  function liveEligibilityCheck(o, dateOfService) {
+    var base = {
+      live: true, checkedAt: (o && o.checkedAt) || new Date().toISOString(), kind: 'eligibility',
+      policyRank: 'primary', label: 'Eligibility \u00B7 Primary', dateOfService: dateOfService,
+      // Spec issue 1 (Craig 2026-12-07): the policy the check was pinned to,
+      // V2's "Primary \u2014 <plan>"; null when nothing was pinned.
+      coverageLabel: (o && o.coverageLabel) || null,
+    };
+    if (o && (o.result === 'verified' || o.result === 'not_verified')) {
+      var h = {
+        status: o.status, coverageStatus: o.coverageStatus, planType: o.planType, networkStatus: o.networkStatus,
+        effectiveDate: o.effectiveDate, terminationDate: o.terminationDate, copay: o.copay,
+        deductibleRemaining: o.deductibleRemaining, outOfPocketRemaining: o.outOfPocketRemaining,
+        summary: o.summary, payerName: o.payerName || null,
+      };
+      var verified = o.result === 'verified';
+      // V2's lines (athena-embed/components/RtvPanel.tsx, eligibility).
+      var line = verified
+        ? 'Coverage: ' + (h.coverageStatus || 'Unknown')
+        : 'Not verified (' + h.status + '). Coverage: ' + (h.coverageStatus || 'no result');
+      return Object.assign(base, {
+        result: verified ? 'active' : 'not_verified', recalled: !!o.recalled,
+        reason: verified ? null : line, summary: verified ? null : line, line: line,
+        failureCode: null, supportReference: o.supportReference || null, retryable: false,
+        response: Object.assign({ kind: 'live' }, h),
+      });
+    }
+    if (o && (o.result === 'not_connected' || o.result === 'not_matched')) {
+      return Object.assign(base, { result: o.result, reason: o.reason || null, response: null });
+    }
+    var code = (o && o.result === 'failed' && o.failureCode) || 'unlisted';
+    var copy = eligFailureCopy(code);
+    var ref = (o && o.supportReference) || null;
+    return Object.assign(base, {
+      result: 'failed', recalled: false, failureCode: code, supportReference: ref, retryable: copy.canRetry,
+      reason: copy.title + '. ' + copy.message, summary: copy.title,
+      response: { kind: 'live', failed: true, notice: copy.title, reason: copy.title + '. ' + copy.message, supportReference: ref },
+    });
+  }
+  // Step 6: the outcome a scenario forces on the run in progress, or null.
+  // runOutcome is { outcome, times, then } — times: how many runs `outcome`
+  // applies to (null = every run, a record problem that stays until the
+  // record is fixed); then: the outcome of the runs after that, if any.
+  function takeForcedEligibilityOutcome() {
+    ELIG_STORE.runOutcomeKey = null;
+    // A live run (Craig 2026-12-07): the platform's outcome, nothing forced.
+    if (ELIG_STORE.liveTpl) {
+      var lv = ELIG_STORE.liveTpl;
+      ELIG_STORE.forcedDetail = lv.result !== 'active' ? lv.summary : null;
+      return lv;
+    }
+    var ro = ELIG_STORE.runOutcome;
+    if (!ro || !ELIG_STORE.run) return null;
+    // After `times` runs the scenario moves on to `then` (when it names one).
+    var key = ro.times != null && (ELIG_STORE.forcedRuns || 0) >= ro.times ? (ro.then || null) : ro.outcome;
+    if (!key || !ELIG_STORE.run[key]) return null;
+    ELIG_STORE.forcedRuns = (ELIG_STORE.forcedRuns || 0) + 1;
+    ELIG_STORE.runOutcomeKey = key;
+    var tpl = ELIG_STORE.run[key];
+    ELIG_STORE.forcedDetail = tpl.result === 'failed' ? (tpl.summary || tpl.reason) : null;
+    return tpl;
+  }
+  // Keeps the eligibility run that just finished as a check with its stored
+  // response. The outcome is the run's own (pass → the Active response; fail →
+  // the failed one) — nothing here decides it. Returns null when no
+  // eligibility data was served (nothing to store, so no "View response").
+  function recordEligibilityCheck() {
+    if (ELIG_STORE.liveTpl) {
+      var live = ELIG_STORE.liveTpl;
+      ELIG_STORE.seq += 1;
+      live.id = 'elig-run-' + ELIG_STORE.seq;
+      ELIG_STORE.checks.unshift(live);
+      ELIG_STORE.lastRun = live;
+      if (typeof ELIG_STORE.onChange === 'function') ELIG_STORE.onChange();
+      return live;
+    }
+    if (!ELIG_STORE.run) return null;
+    var tpl = ELIG_STORE.run[ELIG_STORE.runOutcomeKey || (checkResult('eligibility') === 'pass' ? 'active' : 'notFound')];
+    ELIG_STORE.runOutcomeKey = null;
+    if (!tpl) return null;
+    var now = new Date();
+    function pad(n) { return (n < 10 ? '0' : '') + n; }
+    var ymd = now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate());
+    // The synthetic EDI carries a placeholder date; stamp the run's date.
+    var chk = JSON.parse(JSON.stringify(tpl).split('99990101').join(ymd).split('990101').join(ymd.slice(2)));
+    ELIG_STORE.seq += 1;
+    chk.id = 'elig-run-' + ELIG_STORE.seq;
+    chk.checkedAt = now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate()) +
+      'T' + pad(now.getHours()) + ':' + pad(now.getMinutes()) + ':' + pad(now.getSeconds());
+    chk.kind = 'eligibility';
+    chk.policyRank = 'primary';
+    chk.label = 'Eligibility · Primary';
+    chk.dateOfService = ELIG_STORE.dateOfService || eligDefaultDateOfService();
+    // In live mode only Check Eligibility is live; a run from another door
+    // (the RTV modal, a readiness action) is still the mock, and says so.
+    if (ELIG_STORE.mode === 'live') chk.sample = true;
+    ELIG_STORE.checks.unshift(chk);
+    ELIG_STORE.lastRun = chk;
+    if (typeof ELIG_STORE.onChange === 'function') ELIG_STORE.onChange();
+    return chk;
+  }
+
+  // ---- Step 7: the Checks tab (spec 4.1) -----------------------------------
+  // Read-only, after Case policies and in its style: the eligibility checks
+  // FrontRunner has on file for this patient — the portal's "Prior checks"
+  // (Response, Checked, Result, Reason, Support Reference, paged), with the
+  // portal's columns, order and empty wording (frhc-platform at c9fe96f04;
+  // Craig, 2026-12-05). Newest first, ten to a page, Previous /
+  // "Page N of N" / Next. Discovery runs join this list with the discovery
+  // handoff; until then it lists eligibility checks only. The list is
+  // ELIG_STORE — the same checks "View response" in the message line opens —
+  // so a run made while the modal is open appears at the top.
+  var ELIG_CHECKS_PAGE_SIZE = 10;
+  // The Reason column's wording (Craig, 2026-12-05). The portal's list joins a
+  // failure's title and message with a dash ("Title \u2014 message"); the mock
+  // stores them as "Title. Message". And the portal's sentence ends "the
+  // reference below", but in this list the reference sits beside it, so here
+  // it reads "the support reference" (prototype-only rewording).
+  function eligListReason(reason) {
+    if (!reason) return null;
+    var cut = reason.indexOf('. ');
+    var joined = cut > 0 && cut < reason.length - 2 ? reason.slice(0, cut) + ' \u2014 ' + reason.slice(cut + 2) : reason;
+    return joined.replace('with the reference below', 'with the support reference');
+  }
+  function buildChecksTabDef() {
+    return {
+      key: 'checks',
+      label: 'Checks (' + ELIG_STORE.checks.length + ')',
+      render: function (panel, ctx) {
+        var page = 1;
+        // The visit verifications list pages on its own (ST-D7 R9).
+        var vvPage = 1;
+        function pagerButton(label, className) {
+          var b = el('button', className, label);
+          b.type = 'button';
+          css(b, {
+            background: '#fff', color: THEME.navy, border: '1px solid ' + THEME.navy, borderRadius: '8px',
+            padding: '8px 14px', minHeight: '44px', fontSize: '13px', fontWeight: '600', cursor: 'pointer', fontFamily: 'inherit',
+          });
+          return b;
+        }
+        function setDisabled(b, off) {
+          b.disabled = off;
+          css(b, off
+            ? { opacity: '0.5', cursor: 'default', borderColor: THEME.borderInput, color: THEME.slate500 }
+            : { opacity: '1', cursor: 'pointer', borderColor: THEME.navy, color: THEME.navy });
+        }
+        function draw() {
+          while (panel.firstChild) panel.removeChild(panel.firstChild);
+          var list = ELIG_STORE.checks;
+          var tab = ctx && ctx.tabButtons && ctx.tabButtons.checks;
+          if (tab) tab.textContent = 'Checks (' + list.length + ')';
+          if (!list.length) {
+            var empty = el('div', 'checks-empty', 'No prior eligibility checks for this patient.');
+            css(empty, { fontSize: '13px', color: THEME.slate500, padding: '14px 0', textAlign: 'center' });
+            panel.appendChild(empty);
+            drawVisitVerifications();
+            return;
+          }
+          var pages = Math.max(1, Math.ceil(list.length / ELIG_CHECKS_PAGE_SIZE));
+          if (page > pages) page = pages;
+          // The portal's columns, in its order (EligibilityHistory.tsx).
+          var scroller = el('div', 'checks-scroll');
+          css(scroller, { overflowX: 'auto' });
+          var table = el('table', 'checks-table');
+          css(table, { width: '100%', minWidth: '700px', borderCollapse: 'collapse', fontSize: '12px', color: THEME.slate900 });
+          var thead = el('thead');
+          var hr = el('tr');
+          ['Response', 'Checked', 'Date of service', 'Policy', 'Result', 'Reason', 'Support Reference'].forEach(function (h) {
+            var th = el('th', null, h);
+            th.setAttribute('scope', 'col');
+            css(th, {
+              textAlign: 'left', padding: '0 8px 6px 0', fontSize: '12px', fontWeight: '700', color: THEME.slate500,
+              borderBottom: '1px solid ' + THEME.border, whiteSpace: 'nowrap',
+            });
+            hr.appendChild(th);
+          });
+          thead.appendChild(hr);
+          table.appendChild(thead);
+          var tbody = el('tbody');
+          list.slice((page - 1) * ELIG_CHECKS_PAGE_SIZE, page * ELIG_CHECKS_PAGE_SIZE).forEach(function (chk) {
+            var tr = el('tr', 'check-item');
+            tr.setAttribute('data-check-id', chk.id);
+            css(tr, { cursor: 'pointer' });
+            function cell(field) {
+              var td = el('td');
+              td.setAttribute('data-field', field);
+              css(td, { padding: '8px 8px 8px 0', verticalAlign: 'top', borderBottom: '1px solid ' + THEME.borderSoft, lineHeight: '1.45' });
+              tr.appendChild(td);
+              return td;
+            }
+            var checked = chk.checkedAt && !isNaN(new Date(chk.checkedAt).getTime()) ? eligDayTime(chk.checkedAt) : 'Not recorded';
+            var view = el('button', 'check-view-response', 'View response');
+            view.type = 'button';
+            view.setAttribute('aria-label', 'View response for the check of ' + checked);
+            css(view, {
+              background: '#fff', color: THEME.navy, border: '1px solid ' + THEME.navy, borderRadius: '8px',
+              padding: '6px 10px', minHeight: '44px', fontSize: '13px', fontWeight: '600',
+              cursor: 'pointer', fontFamily: 'inherit', whiteSpace: 'nowrap',
+            });
+            view.addEventListener('click', function (e) { e.stopPropagation(); openStoredEligibilityResponse(chk, view); });
+            cell('Response').appendChild(view);
+            var when = cell('Checked');
+            when.textContent = checked;
+            css(when, { minWidth: '84px' });
+            // Craig 2026-12-07: in live mode the rows on file are sample data.
+            if (chk.sample) {
+              var sampleTag = el('span', 'check-sample', 'Sample');
+              css(sampleTag, { display: 'block', fontSize: '12px', color: THEME.slate500, fontStyle: 'italic' });
+              when.appendChild(sampleTag);
+            }
+            // Craig 2026-12-07 (ST-D6 R3, D-390): the date the check was for.
+            // The sidecar's addition; the portal's list has none.
+            var dos = cell('Date of service');
+            dos.textContent = (chk.dateOfService && fmtRunDate(chk.dateOfService)) || '\u2014';
+            css(dos, { whiteSpace: 'nowrap' });
+            var pol = cell('Policy');
+            pol.textContent = eligPolicyLabel(chk);
+            css(pol, { minWidth: '96px' });
+            cell('Result').appendChild(eligResultChip(chk.result));
+            var reason = cell('Reason');
+            reason.textContent = eligListReason(chk.reason) || '\u2014';
+            css(reason, { minWidth: '130px', overflowWrap: 'break-word' });
+            var refCell = cell('Support Reference');
+            var ref = el('span', 'check-reference', chk.supportReference || '\u2014');
+            if (chk.supportReference) css(ref, { fontFamily: THEME.mono, overflowWrap: 'anywhere' });
+            // Selected to copy into a support ticket, so a click on it does
+            // not open the panel (as in the portal).
+            ref.addEventListener('click', function (e) { e.stopPropagation(); });
+            refCell.appendChild(ref);
+            // A click anywhere else on the row is a mouse shortcut for the
+            // button, which stays the one keyboard and screen-reader control.
+            tr.addEventListener('click', function () { openStoredEligibilityResponse(chk, view); });
+            tbody.appendChild(tr);
+          });
+          table.appendChild(tbody);
+          scroller.appendChild(table);
+          panel.appendChild(scroller);
+          var pager = el('div', 'checks-pager');
+          css(pager, { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '12px', marginTop: '12px' });
+          var prev = pagerButton('Previous', 'checks-prev');
+          var next = pagerButton('Next', 'checks-next');
+          var where = el('span', 'checks-page', 'Page ' + page + ' of ' + pages);
+          where.setAttribute('aria-live', 'polite');
+          css(where, { fontSize: '13px', color: THEME.slate900 });
+          setDisabled(prev, page <= 1);
+          setDisabled(next, page >= pages);
+          // A pager button that has just become disabled can't hold focus: the
+          // other one takes it.
+          prev.addEventListener('click', function () { if (page > 1) { page -= 1; draw(); panel.querySelector(page > 1 ? '.checks-prev' : '.checks-next').focus(); } });
+          next.addEventListener('click', function () { if (page < pages) { page += 1; draw(); panel.querySelector(page < pages ? '.checks-next' : '.checks-prev').focus(); } });
+          pager.appendChild(prev);
+          pager.appendChild(where);
+          pager.appendChild(next);
+          panel.appendChild(pager);
+          drawVisitVerifications();
+        }
+        // Handoff step 10 (2026-12-06): the per-visit outcomes, read-only,
+        // under the checks. The portal's list (CoverageDetailPage.tsx, Visit
+        // Coverage Verifications) is per policy; here it is for the patient,
+        // so it has a Policy column. MOCK: FrontRunner does not give these to
+        // the sidecar yet.
+        // Craig 2026-12-07 (ST-D7): newest first by Recorded then record id,
+        // as the portal sorts (R1); ten to a page with its own pager, which
+        // moves independently of the checks pager (R9); with none on file the
+        // section is not shown at all, as in the portal (R3).
+        function drawVisitVerifications() {
+          var rows = (ELIG_STORE.visitVerifications || []).slice().sort(function (a, b) {
+            return String(b.recordedAt || '').localeCompare(String(a.recordedAt || '')) ||
+              String(b.id || '').localeCompare(String(a.id || ''));
+          });
+          if (!rows.length) return;
+          var vvPages = Math.max(1, Math.ceil(rows.length / ELIG_CHECKS_PAGE_SIZE));
+          if (vvPage > vvPages) vvPage = vvPages;
+          var box = el('section', 'visit-verifications');
+          box.setAttribute('aria-labelledby', 'visit-verifications-title');
+          css(box, { marginTop: '20px', paddingTop: '14px', borderTop: '1px solid ' + THEME.border });
+          var h = el('h3', 'visit-verifications-title', 'Visit coverage verifications');
+          h.id = 'visit-verifications-title';
+          css(h, { margin: '0', fontSize: '14px', fontWeight: '700', color: THEME.slate900 });
+          var note = el('div', 'visit-verifications-note', 'Per-visit outcomes recorded by the eligibility pipeline.');
+          css(note, { fontSize: '12px', color: THEME.slate500, marginTop: '2px' });
+          var waiting = el('div', 'visit-verifications-waiting', 'Sample only. Waiting on data from FrontRunner.');
+          css(waiting, { fontSize: '12px', fontStyle: 'italic', color: THEME.slate500, marginTop: '2px' });
+          box.appendChild(h);
+          box.appendChild(note);
+          box.appendChild(waiting);
+          var scroll = el('div', 'visit-verifications-scroll');
+          css(scroll, { overflowX: 'auto', marginTop: '10px' });
+          var t = el('table', 'visit-verifications-table');
+          css(t, { width: '100%', minWidth: '620px', borderCollapse: 'collapse', fontSize: '12px', color: THEME.slate900 });
+          var th0 = el('thead');
+          var r0 = el('tr');
+          ['Recorded', 'Visit date', 'Policy', 'Account', 'Verification', 'Source'].forEach(function (label) {
+            var th = el('th', null, label);
+            th.setAttribute('scope', 'col');
+            css(th, {
+              textAlign: 'left', padding: '0 8px 6px 0', fontSize: '12px', fontWeight: '700', color: THEME.slate500,
+              borderBottom: '1px solid ' + THEME.border, whiteSpace: 'nowrap',
+            });
+            r0.appendChild(th);
+          });
+          th0.appendChild(r0);
+          t.appendChild(th0);
+          var tb = el('tbody');
+          rows.slice((vvPage - 1) * ELIG_CHECKS_PAGE_SIZE, vvPage * ELIG_CHECKS_PAGE_SIZE).forEach(function (v) {
+            var tr = el('tr', 'visit-verification-item');
+            function cell(field, value) {
+              var td = el('td', null, value == null ? null : value);
+              td.setAttribute('data-field', field);
+              css(td, { padding: '8px 8px 8px 0', verticalAlign: 'top', borderBottom: '1px solid ' + THEME.borderSoft, lineHeight: '1.45' });
+              tr.appendChild(td);
+              return td;
+            }
+            cell('Recorded', v.recordedAt && !isNaN(new Date(v.recordedAt).getTime()) ? eligDayTime(v.recordedAt) : '\u2014');
+            cell('Visit date', v.visitDate ? fmtRunDate(v.visitDate) : '\u2014');
+            cell('Policy', eligPolicyLabel(v));
+            var acct = cell('Account', v.account || '\u2014');
+            if (v.account) css(acct, { fontFamily: THEME.mono });
+            // Craig 2026-12-06: the portal's Patient visit detail rule
+            // (PatientVisitDetailPanel.tsx verificationVariant), not Coverage
+            // Detail's "contains verified", which would colour "Not Verified"
+            // green. A dash when there is no status.
+            var ver = cell('Verification', v.verificationStatus ? null : '\u2014');
+            if (v.verificationStatus) {
+              var vs = String(v.verificationStatus).trim().toLowerCase();
+              var tone = ['verified', 'active', 'eligible'].indexOf(vs) >= 0 ? 'success'
+                : ['inactive', 'ineligible', 'not eligible', 'denied', 'terminated'].indexOf(vs) >= 0 ? 'danger'
+                : ['pending', 'unverified', 'not verified'].indexOf(vs) >= 0 ? 'warning' : 'neutral';
+              var chip = claimsChip(v.verificationStatus, tone);
+              chip.setAttribute('data-tone', tone);
+              ver.appendChild(chip);
+            }
+            cell('Source', v.isClientSupplied ? 'Client-supplied' : 'Pipeline');
+            tb.appendChild(tr);
+          });
+          t.appendChild(tb);
+          scroll.appendChild(t);
+          box.appendChild(scroll);
+          var vvPager = el('div', 'visit-verifications-pager');
+          css(vvPager, { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '12px', marginTop: '12px' });
+          var vvPrev = pagerButton('Previous', 'visit-verifications-prev');
+          var vvNext = pagerButton('Next', 'visit-verifications-next');
+          vvPrev.setAttribute('aria-label', 'Previous page of visit coverage verifications');
+          vvNext.setAttribute('aria-label', 'Next page of visit coverage verifications');
+          var vvWhere = el('span', 'visit-verifications-page', 'Page ' + vvPage + ' of ' + vvPages);
+          vvWhere.setAttribute('aria-live', 'polite');
+          css(vvWhere, { fontSize: '13px', color: THEME.slate900 });
+          setDisabled(vvPrev, vvPage <= 1);
+          setDisabled(vvNext, vvPage >= vvPages);
+          vvPrev.addEventListener('click', function () { if (vvPage > 1) { vvPage -= 1; draw(); panel.querySelector(vvPage > 1 ? '.visit-verifications-prev' : '.visit-verifications-next').focus(); } });
+          vvNext.addEventListener('click', function () { if (vvPage < vvPages) { vvPage += 1; draw(); panel.querySelector(vvPage < vvPages ? '.visit-verifications-next' : '.visit-verifications-prev').focus(); } });
+          vvPager.appendChild(vvPrev);
+          vvPager.appendChild(vvWhere);
+          vvPager.appendChild(vvNext);
+          box.appendChild(vvPager);
+          panel.appendChild(box);
+        }
+        // A run made while the modal is open: back to page 1, where it is.
+        ELIG_STORE.onChange = function () {
+          if (!document.contains(panel)) { ELIG_STORE.onChange = null; return; }
+          page = 1;
+          draw();
+        };
+        draw();
+      },
+    };
+  }
+
+  // "Dec 5, 2026, 9:15 AM" — the portal's check time format (formatDayTime).
+  function eligDayTime(iso) {
+    var d = iso ? new Date(iso) : null;
+    if (!d || isNaN(d.getTime())) return 'Check time not recorded';
+    return d.toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+  }
+  function eligMoney(n) {
+    return '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+  // The result chip: Active / Inactive / Failed / Unknown (portal vocabulary).
+  var ELIG_RESULT = {
+    active: ['Active', 'success'], inactive: ['Inactive', 'danger'],
+    failed: ['Failed', 'danger'], unknown: ['Unknown', 'neutral'],
+    not_verified: ['Not verified', 'warning'],
+  };
+  function eligResultChip(result) {
+    var r = ELIG_RESULT[result] || ELIG_RESULT.unknown;
+    var chip = claimsChip(r[0], r[1]);
+    chip.setAttribute('data-elig-result', result || 'unknown');
+    return chip;
+  }
+  // Network status in WORDS (spec issue 5: the portal showed "in_network").
+  function eligNetworkWords(raw) {
+    if (!raw) return null;
+    // Craig 2026-12-05 (R5 Q4): the platform's own wording, formatNetworkStatus
+    // (frhc-platform website shared/lib/eligibilityDiff.ts:48-53), which the
+    // rest of FrontRunner uses; any other value shows as the platform shows it.
+    if (raw === 'in_network') return 'In-Network';
+    if (raw === 'out_of_network') return 'Out-of-Network';
+    return String(raw);
+  }
+  // Per-entry network chip: In-Network green, Out-of-Network amber,
+  // Not applicable (W) grey.
+  function eligNetworkChip(network) {
+    if (network === 'in') return claimsChip('In-Network', 'success');
+    if (network === 'out') return claimsChip('Out-of-Network', 'warning');
+    return claimsChip('Not applicable (W)', 'neutral');
+  }
+  function eligNetworkLabel(network) {
+    return network === 'in' ? 'In-Network' : network === 'out' ? 'Out-of-Network' : 'Not applicable';
+  }
+
+  // A panel card: bordered, with a muted header strip (the portal's cards).
+  function eligCard(title, testKey) {
+    var card = el('section', 'elig-panel-card');
+    if (testKey) card.setAttribute('data-elig-section', testKey);
+    css(card, { border: '1px solid ' + THEME.border, borderRadius: '8px', background: '#fff', overflow: 'hidden' });
+    var head = el('h3', 'elig-panel-card-title', title);
+    css(head, {
+      margin: '0', padding: '10px 14px', fontFamily: THEME.headingFont, fontSize: '14px', fontWeight: '600',
+      color: THEME.slate900, background: THEME.inset, borderBottom: '1px solid ' + THEME.border,
+    });
+    card.appendChild(head);
+    var body = el('div', 'elig-panel-card-body');
+    css(body, { padding: '12px 14px' });
+    card.appendChild(body);
+    card._body = body;
+    return card;
+  }
+  // Label-over-value grid. pairs: [label, value | Node, fullWidth?].
+  function eligFieldGrid(pairs) {
+    var grid = el('dl', 'elig-panel-fields');
+    css(grid, { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px 16px', margin: '0' });
+    pairs.forEach(function (pair) {
+      var cell = el('div');
+      cell.setAttribute('data-field', pair[0]);
+      css(cell, { minWidth: '0', gridColumn: pair[2] ? '1 / -1' : 'auto' });
+      var dt = el('dt', null, pair[0]);
+      css(dt, { fontSize: '12px', color: THEME.slate500, margin: '0' });
+      var dd = el('dd');
+      css(dd, { margin: '2px 0 0', fontSize: '13px', fontWeight: '600', color: THEME.slate900, overflowWrap: 'break-word' });
+      var v = pair[1];
+      if (v && v.nodeType) dd.appendChild(v);
+      else dd.textContent = v == null || v === '' ? '—' : String(v);
+      cell.appendChild(dt);
+      cell.appendChild(dd);
+      grid.appendChild(cell);
+    });
+    return grid;
+  }
+  function eligOutlineButton(label, className) {
+    var b = el('button', className || null, label);
+    b.type = 'button';
+    css(b, {
+      background: '#fff', color: THEME.navy, border: '1px solid ' + THEME.navy, borderRadius: '8px',
+      padding: '8px 14px', minHeight: '44px', fontSize: '13px', fontWeight: '600', cursor: 'pointer',
+      fontFamily: 'inherit', textAlign: 'left',
+    });
+    return b;
+  }
+
+  // ---- "View all copays, deductibles, coinsurance & out-of-pocket" ---------
+  // (spec 4.2.) A modal over the sidecar, above the panel, laid out as the
+  // portal's CostShareByServiceTypeDialog (frhc-platform at c9fe96f04; Craig,
+  // 2026-12-05): navy header with the title and "<payer> · Checked <date,
+  // time>"; one row per service type; each cell lists EVERY amount the payer
+  // returned: the figure with its period and dates on one line, then the
+  // network and level chips side by side; "—" when nothing came back. The
+  // footer's Close, the header's X and Escape return to the panel; as in the
+  // portal, a click outside does not close it.
+  var ELIG_COST_SHARE_TITLE = 'View all copays, deductibles, coinsurance & out-of-pocket';
+  var ELIG_COST_SHARE_COLUMNS = [
+    ['copay', 'Copay'], ['deductible', 'Deductible'], ['coinsurance', 'Coinsurance'], ['outOfPocket', 'Out-of-pocket'],
+  ];
+  function eligCostShareCell(amounts) {
+    var td = el('td');
+    css(td, { padding: '10px', verticalAlign: 'top', borderTop: '1px solid ' + THEME.border });
+    if (!amounts || !amounts.length) {
+      td.textContent = '\u2014';
+      td.setAttribute('aria-label', 'Not returned');
+      css(td, { color: THEME.slate500 });
+      return td;
+    }
+    amounts.forEach(function (a, i) {
+      var item = el('div', 'elig-cost-amount');
+      css(item, { marginTop: i ? '8px' : '0' });
+      var top = el('div', 'elig-cost-amount-line');
+      css(top, { display: 'flex', flexWrap: 'wrap', alignItems: 'baseline', columnGap: '8px' });
+      var value = el('span', 'elig-cost-amount-value', a.value || '\u2014');
+      css(value, { fontSize: '13px', fontWeight: '600', color: a.value ? THEME.slate900 : THEME.slate500, whiteSpace: 'nowrap' });
+      top.appendChild(value);
+      if (a.period) {
+        var period = el('span', 'elig-cost-amount-period', a.period);
+        css(period, { fontSize: '12px', color: THEME.slate500 });
+        top.appendChild(period);
+      }
+      if (a.dates) {
+        var dates = el('span', 'elig-cost-amount-dates', a.dates);
+        css(dates, { fontSize: '12px', color: THEME.slate500 });
+        top.appendChild(dates);
+      }
+      var chips = el('div', 'elig-cost-amount-chips');
+      css(chips, { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '4px', marginTop: '4px' });
+      chips.appendChild(eligNetworkChip(a.network));
+      if (a.level) chips.appendChild(claimsChip(a.level, 'neutral'));
+      item.appendChild(top);
+      item.appendChild(chips);
+      td.appendChild(item);
+    });
+    return td;
+  }
+  function openEligCostShareModal(chk, opener) {
+    var resp = (chk && chk.response) || {};
+    var rows = Array.isArray(resp.costShare) ? resp.costShare : [];
+    var overlay = el('div', 'elig-cost-share-overlay');
+    css(overlay, {
+      position: 'fixed', inset: '0', background: 'rgba(15, 23, 42, 0.55)', zIndex: '1200',
+      display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '12px',
+    });
+    var dialog = el('div', 'elig-cost-share');
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.setAttribute('aria-labelledby', 'elig-cost-share-title');
+    css(dialog, {
+      background: '#fff', borderRadius: '12px', width: '100%', maxWidth: '1152px', maxHeight: '100%',
+      display: 'flex', flexDirection: 'column', overflow: 'hidden', boxShadow: '0 20px 45px rgba(0,0,0,0.28)',
+      color: THEME.slate900,
+    });
+    var header = el('div');
+    css(header, {
+      display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '12px',
+      padding: '14px 8px 14px 18px', background: THEME.navyGradient, color: '#fff', flex: 'none',
+    });
+    var headText = el('div');
+    css(headText, { minWidth: '0' });
+    var title = el('h2', null, ELIG_COST_SHARE_TITLE);
+    title.id = 'elig-cost-share-title';
+    css(title, { margin: '0', fontFamily: THEME.headingFont, fontSize: '16px', fontWeight: '600', color: '#fff', lineHeight: '1.3' });
+    var carrier = (resp.analysis && resp.analysis.carrier) || (resp.payer && resp.payer.respondingPayer) || null;
+    var checkedAt = chk && chk.checkedAt ? new Date(chk.checkedAt) : null;
+    var sub = el('div', 'elig-cost-share-sub', (carrier || 'Payer not named') + ' \u00B7 ' +
+      (checkedAt && !isNaN(checkedAt.getTime()) ? 'Checked ' + eligDayTime(chk.checkedAt) : 'Check date not recorded'));
+    css(sub, { fontSize: '13px', color: 'rgba(255,255,255,0.85)', marginTop: '3px' });
+    headText.appendChild(title);
+    headText.appendChild(sub);
+    var x = el('button', 'elig-cost-share-x', '\u00D7');
+    x.type = 'button';
+    x.setAttribute('aria-label', 'Close');
+    css(x, {
+      width: '44px', height: '44px', flex: 'none', background: 'transparent', border: 'none', borderRadius: '8px',
+      fontSize: '22px', lineHeight: '1', color: '#fff', cursor: 'pointer', fontFamily: 'inherit',
+    });
+    header.appendChild(headText);
+    header.appendChild(x);
+
+    // The table scrolls inside the dialog: sideways at the sidecar's width,
+    // down when the payer returned many service types.
+    var scroller = el('div', 'elig-cost-share-scroll');
+    scroller.setAttribute('tabindex', '0');
+    scroller.setAttribute('role', 'region');
+    scroller.setAttribute('aria-label', 'Cost share by service type');
+    css(scroller, { flex: '1', minHeight: '0', overflow: 'auto', padding: '14px 18px' });
+    var tableBox = el('div', 'elig-cost-share-box');
+    css(tableBox, { border: '1px solid ' + THEME.border, borderRadius: '8px', background: '#fff', minWidth: '720px' });
+    var table = el('table', 'elig-cost-share-table');
+    css(table, { width: '100%', borderCollapse: 'separate', borderSpacing: '0', fontSize: '13px' });
+    var thead = el('thead');
+    var hr = el('tr');
+    ['Service type'].concat(ELIG_COST_SHARE_COLUMNS.map(function (c) { return c[1]; })).forEach(function (h) {
+      var th = el('th', null, h);
+      th.setAttribute('scope', 'col');
+      css(th, {
+        position: 'sticky', top: '0', background: THEME.inset, textAlign: 'left', padding: '10px',
+        fontSize: '12px', fontWeight: '700', color: THEME.slate500, borderBottom: '1px solid ' + THEME.border,
+      });
+      hr.appendChild(th);
+    });
+    thead.appendChild(hr);
+    table.appendChild(thead);
+    var tbody = el('tbody');
+    rows.forEach(function (row) {
+      var tr = el('tr');
+      tr.setAttribute('data-service-type', row.serviceType);
+      var th = el('th', null, row.serviceType);
+      th.setAttribute('scope', 'row');
+      css(th, {
+        textAlign: 'left', verticalAlign: 'top', padding: '10px', fontSize: '13px', fontWeight: '600',
+        color: THEME.slate900, borderTop: '1px solid ' + THEME.border, width: '150px',
+      });
+      tr.appendChild(th);
+      ELIG_COST_SHARE_COLUMNS.forEach(function (c) { tr.appendChild(eligCostShareCell(row[c[0]])); });
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    if (rows.length) {
+      tableBox.appendChild(table);
+      scroller.appendChild(tableBox);
+    } else {
+      var empty = el('p', 'elig-cost-share-empty', 'The payer returned no copay, deductible, coinsurance or out-of-pocket lines for this check.');
+      empty.setAttribute('role', 'status');
+      css(empty, {
+        margin: '0', padding: '12px', fontSize: '13px', color: THEME.slate900, background: THEME.inset,
+        border: '1px solid ' + THEME.border, borderRadius: '8px',
+      });
+      scroller.appendChild(empty);
+    }
+
+    var footer = el('div');
+    css(footer, { display: 'flex', justifyContent: 'flex-end', padding: '10px 14px', borderTop: '1px solid ' + THEME.border, flex: 'none' });
+    var closeBtn = eligOutlineButton('Close', 'elig-cost-share-close');
+    css(closeBtn, { textAlign: 'center', minWidth: '88px' });
+    footer.appendChild(closeBtn);
+
+    dialog.appendChild(header);
+    dialog.appendChild(scroller);
+    dialog.appendChild(footer);
+    overlay.appendChild(dialog);
+
+    var closed = false;
+    function close() {
+      if (closed) return;
+      closed = true;
+      deregister();
+      document.removeEventListener('keydown', onKey, true);
+      if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+      if (opener && typeof opener.focus === 'function' && document.contains(opener)) opener.focus();
+    }
+    // Capture phase: Escape and Tab stop here, so neither the panel nor the
+    // modal underneath reacts.
+    function onKey(e) {
+      if (document.body.lastElementChild !== overlay) return;
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); return; }
+      if (e.key === 'Tab') { e.stopPropagation(); trapFocus(dialog, e); }
+    }
+    x.addEventListener('click', close);
+    closeBtn.addEventListener('click', close);
+    document.addEventListener('keydown', onKey, true);
+    var deregister = registerModalCloser(close);
+    document.body.appendChild(overlay);
+    closeBtn.focus();
+    return { close: close };
+  }
+
+  // ---- Panel sections, in the portal's order (spec 1.2) --------------------
+  function eligAnalysisCard(resp, chk) {
+    var a = resp.analysis || {};
+    var card = eligCard('Insurance & Coverage Analysis', 'analysis');
+    var all = eligOutlineButton(ELIG_COST_SHARE_TITLE, 'elig-view-cost-share');
+    css(all, { width: '100%', marginBottom: '12px' });
+    all.addEventListener('click', function () { openEligCostShareModal(chk, all); });
+    card._body.appendChild(all);
+    card._body.appendChild(eligFieldGrid([
+      ['Carrier', a.carrier],
+      ['Member ID', a.memberId],
+      ['Plan type', a.planType],
+      ['Copay', a.copay],
+      ['Deductible remaining', a.deductibleRemaining],
+      ['OOP remaining', a.oopRemaining],
+      ['Network status', eligNetworkWords(a.networkStatus)],
+      ['Verification', a.verification === 'verified' ? claimsChip('Verified', 'success')
+        : a.verification === 'partial' ? claimsChip('Partial', 'warning') : claimsChip('Failed', 'danger')],
+    ]));
+    var alertsHead = el('div', 'elig-alerts-title', 'Coverage Alerts');
+    css(alertsHead, {
+      margin: '14px 0 6px', paddingTop: '12px', borderTop: '1px solid ' + THEME.border,
+      fontSize: '13px', fontWeight: '700', color: THEME.slate900,
+    });
+    card._body.appendChild(alertsHead);
+    var alerts = Array.isArray(resp.coverageAlerts) ? resp.coverageAlerts : [];
+    if (!alerts.length) {
+      var none = el('div', 'elig-alerts-none', 'No coverage alerts.');
+      css(none, { fontSize: '13px', color: THEME.slate500 });
+      card._body.appendChild(none);
+    } else {
+      alerts.forEach(function (text) {
+        var alert = el('div', 'elig-alert', text);
+        css(alert, {
+          fontSize: '13px', color: '#9a3412', background: 'var(--warning-bg)', border: '1px solid var(--warning-border)',
+          borderRadius: '6px', padding: '8px 10px', marginBottom: '6px',
+        });
+        card._body.appendChild(alert);
+      });
+    }
+    var status = el('div', 'elig-coverage-status', 'Coverage status: ' + (resp.coverageStatus || 'Unknown') + '.');
+    css(status, { fontSize: '13px', color: THEME.slate900, marginTop: '8px' });
+    card._body.appendChild(status);
+    return card;
+  }
+  function eligCoveragePeriodCard(resp) {
+    var cp = resp.coveragePeriod || {};
+    var card = eligCard('Coverage period returned', 'coverage-period');
+    card._body.appendChild(eligFieldGrid([
+      ['Effective date', cp.effectiveDate ? fmtRunDate(cp.effectiveDate) : 'Not returned'],
+      ['Termination date', cp.terminationDate ? fmtRunDate(cp.terminationDate) : 'Not returned'],
+    ]));
+    return card;
+  }
+  function eligFrhcStatusChip(resp) {
+    var tone = resp.frhcStatus === 'Active' ? 'success' : resp.frhcStatus === 'Inactive' ? 'danger' : 'neutral';
+    var wrap = el('div', 'elig-frhc-status');
+    wrap.setAttribute('data-elig-section', 'frhc-status');
+    wrap.appendChild(claimsChip('FRHC status: ' + (resp.frhcStatus || 'Unknown'), tone));
+    return wrap;
+  }
+  function eligPayerCard(resp) {
+    var py = resp.payer || {};
+    var card = eligCard('Payer', 'payer');
+    card._body.appendChild(eligFieldGrid([
+      ['Responding payer', py.respondingPayer],
+      ['Payer ID', py.payerId],
+      ['Phone', py.phone],
+      ['Contact', py.contact],
+    ]));
+    return card;
+  }
+  function eligMemberCard(resp) {
+    var m = resp.member || {};
+    var card = eligCard('Member returned by the payer', 'member');
+    card._body.appendChild(eligFieldGrid([
+      ['Name', m.name],
+      ['Member ID', m.memberId],
+      ['Date of birth', m.dateOfBirth ? fmtRunDate(m.dateOfBirth) : null],
+      ['Gender', m.gender],
+      ['Relationship', m.relationship],
+      ['Address', m.address, true],
+    ]));
+    return card;
+  }
+  // One accumulator: "In-Network · Individual", From <date>, Met $X of $Y,
+  // the shared meter bar, "$Z remaining".
+  function eligAccumulatorLine(acc) {
+    var line = el('div', 'elig-accum');
+    css(line, { marginTop: '10px' });
+    var top = el('div');
+    css(top, { display: 'flex', justifyContent: 'space-between', gap: '4px 12px', flexWrap: 'wrap', fontSize: '12px' });
+    var scope = el('span', null, eligNetworkLabel(acc.network) + ' · ' + acc.level);
+    css(scope, { fontWeight: '600', color: THEME.slate900 });
+    var amounts = el('span', null, 'Met ' + eligMoney(acc.met) + ' of ' + eligMoney(acc.total));
+    css(amounts, { color: THEME.slate900 });
+    top.appendChild(scope);
+    top.appendChild(amounts);
+    line.appendChild(top);
+    line.appendChild(buildMeterBar(acc.met, acc.total, acc.kind + ' — ' + eligNetworkLabel(acc.network) + ' ' + acc.level));
+    var foot = el('div');
+    css(foot, { display: 'flex', justifyContent: 'space-between', gap: '4px 12px', flexWrap: 'wrap', fontSize: '12px', color: THEME.slate500, marginTop: '3px' });
+    foot.appendChild(el('span', null, acc.from ? 'From ' + fmtRunDate(acc.from) : ''));
+    foot.appendChild(el('span', null, eligMoney(acc.remaining) + ' remaining'));
+    line.appendChild(foot);
+    return line;
+  }
+  // One benefit entry: benefit, network chip, prior-auth chip, place of
+  // service line; the value on the right.
+  function eligBenefitEntry(entry) {
+    var row = el('div', 'elig-benefit-entry');
+    css(row, {
+      display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '6px 12px',
+      padding: '9px 0', borderTop: '1px solid ' + THEME.borderSoft,
+    });
+    var left = el('div');
+    css(left, { minWidth: '0' });
+    var name = el('div', null, entry.benefit);
+    css(name, { fontSize: '13px', fontWeight: '600', color: THEME.slate900 });
+    left.appendChild(name);
+    var chips = el('div');
+    css(chips, { display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '4px' });
+    chips.appendChild(eligNetworkChip(entry.network));
+    if (entry.priorAuth === 'required') chips.appendChild(claimsChip('Prior auth required', 'warning'));
+    else if (entry.priorAuth === 'not_required') chips.appendChild(claimsChip('No prior auth', 'neutral'));
+    left.appendChild(chips);
+    if (entry.placeOfService) {
+      var pos = el('div', null, 'Place of service: ' + entry.placeOfService);
+      css(pos, { fontSize: '12px', color: THEME.slate500, marginTop: '4px' });
+      left.appendChild(pos);
+    }
+    row.appendChild(left);
+    var value = el('div', 'elig-benefit-value', entry.value || '—');
+    css(value, { fontSize: '13px', fontWeight: '600', color: THEME.slate900, whiteSpace: 'nowrap', flex: 'none' });
+    row.appendChild(value);
+    return row;
+  }
+  function eligBenefitSectionBody(section) {
+    var body = el('div', 'elig-benefit-body');
+    css(body, { padding: '4px 14px 12px' });
+    var pc = section.planCoverage;
+    if (pc) {
+      var plan = el('div', 'elig-plan-coverage');
+      css(plan, { padding: '8px 0' });
+      var head = el('div');
+      css(head, { display: 'flex', justifyContent: 'space-between', gap: '6px 12px', flexWrap: 'wrap' });
+      var benefit = el('span', null, pc.benefit + (pc.planName ? ' · ' + pc.planName : ''));
+      css(benefit, { fontSize: '13px', fontWeight: '600', color: THEME.slate900 });
+      head.appendChild(benefit);
+      if (pc.planType) head.appendChild(claimsChip(pc.planType, 'neutral'));
+      plan.appendChild(head);
+      var dates = pc.coverageDates || {};
+      var meta = [
+        pc.networkNote,
+        dates.from ? 'Coverage ' + fmtRunDate(dates.from) + (dates.to ? ' to ' + fmtRunDate(dates.to) : ' onward') : null,
+        pc.coverageBasis ? 'Coverage Basis: ' + pc.coverageBasis : null,
+      ].filter(Boolean);
+      meta.forEach(function (text) {
+        var m = el('div', null, text);
+        css(m, { fontSize: '12px', color: THEME.slate500, marginTop: '3px' });
+        plan.appendChild(m);
+      });
+      body.appendChild(plan);
+    }
+    var accs = Array.isArray(section.accumulators) ? section.accumulators : [];
+    var kinds = [];
+    accs.forEach(function (a) { if (kinds.indexOf(a.kind) === -1) kinds.push(a.kind); });
+    kinds.forEach(function (kind) {
+      var group = el('div', 'elig-accum-group');
+      group.setAttribute('data-accum-kind', kind);
+      css(group, { padding: '10px 0', borderTop: '1px solid ' + THEME.borderSoft });
+      var title = el('div', null, kind);
+      css(title, { fontSize: '13px', fontWeight: '700', color: THEME.slate900 });
+      group.appendChild(title);
+      accs.filter(function (a) { return a.kind === kind; }).forEach(function (a) {
+        group.appendChild(eligAccumulatorLine(a));
+      });
+      body.appendChild(group);
+    });
+    (section.entries || []).forEach(function (entry) { body.appendChild(eligBenefitEntry(entry)); });
+    return body;
+  }
+  function eligBenefitsCard(resp) {
+    var sections = Array.isArray(resp.benefits) ? resp.benefits : [];
+    var card = eligCard('Benefits by service type', 'benefits');
+    css(card._body, { padding: '0' });
+    var count = el('div', 'elig-benefits-count',
+      sections.length + (sections.length === 1 ? ' section' : ' sections') + ' returned by the payer');
+    css(count, { fontSize: '12px', color: THEME.slate500, padding: '10px 14px' });
+    card._body.appendChild(count);
+    sections.forEach(function (section, i) {
+      var entries = (section.planCoverage ? 1 : 0) + (section.accumulators || []).length + (section.entries || []).length;
+      var item = el('div', 'elig-benefit-section');
+      css(item, { borderTop: '1px solid ' + THEME.border });
+      var bodyId = 'elig-benefit-' + i;
+      var toggle = el('button', 'elig-benefit-toggle');
+      toggle.type = 'button';
+      toggle.setAttribute('aria-controls', bodyId);
+      css(toggle, {
+        display: 'flex', alignItems: 'center', gap: '8px', width: '100%', minHeight: '44px', padding: '8px 14px',
+        background: 'transparent', border: 'none', cursor: 'pointer', fontFamily: 'inherit', textAlign: 'left',
+      });
+      var chevron = el('span', null, '›');
+      chevron.setAttribute('aria-hidden', 'true');
+      css(chevron, { fontSize: '16px', color: THEME.slate500, flex: 'none', width: '12px', transition: 'transform 120ms' });
+      var name = el('span', null, section.serviceType);
+      css(name, { fontSize: '13px', fontWeight: '600', color: THEME.slate900, flex: '1', minWidth: '0' });
+      var n = el('span', null, entries + (entries === 1 ? ' entry' : ' entries'));
+      css(n, { fontSize: '12px', color: THEME.slate500, flex: 'none' });
+      toggle.appendChild(chevron);
+      toggle.appendChild(name);
+      toggle.appendChild(claimsChip(section.status || 'Unknown', section.status === 'Active' ? 'success' : 'neutral'));
+      toggle.appendChild(n);
+      var body = eligBenefitSectionBody(section);
+      body.id = bodyId;
+      function setOpen(open) {
+        toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+        body.style.display = open ? 'block' : 'none';
+        chevron.style.transform = open ? 'rotate(90deg)' : 'none';
+      }
+      toggle.addEventListener('click', function () { setOpen(toggle.getAttribute('aria-expanded') !== 'true'); });
+      // The first section (Health Benefit Plan Coverage) starts open, as in the portal.
+      setOpen(i === 0);
+      item.appendChild(toggle);
+      item.appendChild(body);
+      card._body.appendChild(item);
+    });
+    return card;
+  }
+  // Raw 270 / 271 (X12 EDI) · Audited · Reveal raw EDI — the same block in
+  // the success and the failed panel, worded as the platform's production
+  // branch (frhc-platform main 5e7843dbb, StoredEligibilityMessages.tsx;
+  // Craig, 2026-12-05). After the reveal: "271 · response" (the stored-message
+  // line when there is none), "270 · request", the rejections note and the
+  // access line. PROTOTYPE: the EDI is synthetic sample text and the reveal is
+  // neither logged nor role-checked here; on the platform it is audited and
+  // role-gated server-side (spec contract gaps 2 and 3).
+  //   raw: { request270, response271 } — either may be null.
+  function eligRawEdiCard(raw) {
+    raw = raw || {};
+    var card = eligCard('Raw 270 / 271 (X12 EDI)', 'raw-edi');
+    var row = el('div');
+    css(row, { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px 12px', flexWrap: 'wrap' });
+    var audited = claimsChip('Audited', 'neutral');
+    audited.className = 'elig-raw-edi-audited';
+    var reveal = eligOutlineButton('Reveal raw EDI', 'elig-reveal-edi');
+    row.appendChild(audited);
+    row.appendChild(reveal);
+    card._body.appendChild(row);
+    var out = el('div', 'elig-raw-edi');
+    out.setAttribute('aria-live', 'polite');
+    out.setAttribute('tabindex', '-1');
+    out.setAttribute('role', 'group');
+    out.setAttribute('aria-label', 'Raw 270 / 271');
+    css(out, { outline: 'none' });
+    card._body.appendChild(out);
+    reveal.addEventListener('click', function () {
+      reveal.disabled = true;
+      css(reveal, { opacity: '0.6', cursor: 'default' });
+      var note = el('div', 'elig-raw-edi-note', 'Prototype: sample EDI. The reveal is not logged here.');
+      css(note, { fontSize: '12px', fontStyle: 'italic', color: THEME.slate500, marginTop: '10px' });
+      out.appendChild(note);
+      [['271 \u00B7 response', raw.response271], ['270 \u00B7 request', raw.request270]].forEach(function (pair) {
+        var label = el('div', 'elig-raw-edi-label', pair[0]);
+        css(label, { fontSize: '13px', fontWeight: '600', color: THEME.slate900, margin: '10px 0 4px' });
+        out.appendChild(label);
+        if (!pair[1]) {
+          var none = el('div', 'elig-raw-edi-unavailable', 'Stored message is unavailable for this check.');
+          css(none, { fontSize: '13px', color: THEME.slate500 });
+          out.appendChild(none);
+          return;
+        }
+        var pre = el('pre', null, pair[1]);
+        pre.setAttribute('tabindex', '0');
+        css(pre, {
+          margin: '0', padding: '10px', background: THEME.inset, border: '1px solid ' + THEME.border, borderRadius: '6px',
+          fontFamily: THEME.mono, fontSize: '12px', lineHeight: '1.5', color: THEME.slate900,
+          whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: '220px', overflowY: 'auto',
+        });
+        out.appendChild(pre);
+      });
+      var rejections = el('div', 'elig-raw-edi-rejections',
+        'Rejections may apply to a different loop; they do not replace the selected coverage result.');
+      css(rejections, { fontSize: '13px', color: THEME.slate500, marginTop: '10px', lineHeight: '1.45' });
+      out.appendChild(rejections);
+      var phi = el('div', 'elig-raw-edi-phi', 'Contains PHI; every reveal is access-logged.');
+      css(phi, { fontSize: '12px', color: THEME.slate500, marginTop: '6px' });
+      out.appendChild(phi);
+      // The button is now disabled, so focus would fall to the page: move it
+      // to what was revealed.
+      out.focus();
+    });
+    return card;
+  }
+  // ---- Panel, failed check (spec 1.2 "Panel, failed check") ----------------
+  // No payer result to lay out, so in place of the sections: the
+  // temporarily-unavailable notice with the support reference, the reason in
+  // a blue box, and the same Raw 270 / 271 (X12 EDI) block as the success
+  // panel — whose 271 reads "Stored message is unavailable for this check."
+  // (Revised 2026-12-05: the earlier "Complete 271 response" block with a 270
+  // toggle was the Replit dev build's wording; production's is used instead.)
+  function eligFailedSections(chk) {
+    var resp = chk.response || {};
+    var reference = resp.supportReference || chk.supportReference || null;
+    var reason = resp.reason || chk.reason || null;
+    // Prototype-only rewording (Craig, 2026-12-05): the portal's sentence says
+    // "the reference below", but in this panel the reference sits above it.
+    if (reason) reason = reason.replace('the reference below', 'the reference above');
+    var out = [];
+
+    var notice = el('div', 'elig-failed-notice');
+    notice.setAttribute('data-elig-section', 'failed-notice');
+    css(notice, {
+      background: THEME.inset, border: '1px solid ' + THEME.border, borderRadius: '8px',
+      padding: '10px 12px', fontSize: '13px', color: THEME.slate900, lineHeight: '1.45',
+    });
+    var noticeTitle = el('div', 'elig-failed-notice-title', resp.notice || 'Temporarily unavailable');
+    css(noticeTitle, { fontWeight: '700' });
+    notice.appendChild(noticeTitle);
+    var refLine = el('div', 'elig-failed-reference');
+    css(refLine, { marginTop: '3px', color: THEME.slate500, overflowWrap: 'anywhere' });
+    refLine.appendChild(document.createTextNode('Support reference '));
+    var refVal = el('span', null, reference || '\u2014');
+    css(refVal, { fontFamily: THEME.mono, fontSize: '12px', color: THEME.slate900 });
+    refLine.appendChild(refVal);
+    notice.appendChild(refLine);
+    out.push(notice);
+
+    if (reason) {
+      var box = el('div', 'elig-failed-reason', reason);
+      box.setAttribute('data-elig-section', 'failed-reason');
+      css(box, {
+        fontSize: '13px', color: THEME.infoFg, background: THEME.infoBg, border: '1px solid ' + THEME.infoBorder,
+        borderRadius: '8px', padding: '10px 12px', lineHeight: '1.45',
+      });
+      out.push(box);
+    }
+
+    var card = eligRawEdiCard({ request270: resp.request270, response271: resp.response271 });
+    out.push(card);
+    return out;
+  }
+  function eligPanelBody(chk) {
+    var body = el('div', 'elig-panel-sections');
+    css(body, { display: 'flex', flexDirection: 'column', gap: '14px' });
+    var resp = chk.response || {};
+    if (resp.kind === 'live') return eligLiveBody(chk, body);
+    if (resp.kind !== 'result') {
+      eligFailedSections(chk).forEach(function (node) { body.appendChild(node); });
+      return body;
+    }
+    body.appendChild(eligAnalysisCard(resp, chk));
+    body.appendChild(eligCoveragePeriodCard(resp));
+    body.appendChild(eligFrhcStatusChip(resp));
+    body.appendChild(eligPayerCard(resp));
+    body.appendChild(eligMemberCard(resp));
+    body.appendChild(eligBenefitsCard(resp));
+    body.appendChild(eligRawEdiCard(resp.rawEdi));
+    return body;
+  }
+
+  // Craig 2026-12-07 (gap 1, "this run's answer only"): a LIVE check's
+  // panel — the answer this session's run got, held in memory, headline
+  // fields only (V2's normalizeEligibilityCheckResult). No raw 270/271
+  // (staff only in V2), no subscriber details, no technical detail.
+  function eligLiveMoney(v) {
+    if (v === null || v === undefined || v === '') return 'Not returned';
+    var n = Number(v);
+    return isFinite(n) ? '$' + n.toFixed(2) : String(v);
+  }
+  function eligLiveBody(chk, body) {
+    var resp = chk.response || {};
+    var note = el('div', 'elig-live-note', chk.recalled
+      ? recalledCheckNote(chk.checkedAt, 'eligibility') + '.'
+      : 'The platform\u2019s answer to this session\u2019s check.');
+    note.setAttribute('data-elig-section', 'live-note');
+    css(note, { fontSize: '13px', color: THEME.slate500, lineHeight: '1.45' });
+    body.appendChild(note);
+    if (resp.failed) {
+      var box = el('div', 'elig-failed-reason', resp.reason || resp.notice || 'Temporarily unavailable');
+      box.setAttribute('data-elig-section', 'failed-reason');
+      css(box, {
+        fontSize: '13px', color: THEME.infoFg, background: THEME.infoBg, border: '1px solid ' + THEME.infoBorder,
+        borderRadius: '8px', padding: '10px 12px', lineHeight: '1.45',
+      });
+      body.appendChild(box);
+    } else {
+      var rows = [
+        ['Result', chk.line || ''],
+        ['Payer', resp.payerName || 'Not returned'],
+        ['Coverage status', resp.coverageStatus || 'Unknown'],
+        ['Plan type', resp.planType || 'Not returned'],
+        ['Network', eligNetworkWords(resp.networkStatus) || 'Not returned'],
+        ['Effective', resp.effectiveDate ? (fmtRunDate(resp.effectiveDate) || resp.effectiveDate) : 'Not returned'],
+        ['Terminates', resp.terminationDate ? (fmtRunDate(resp.terminationDate) || resp.terminationDate) : 'None returned'],
+        ['Copay', eligLiveMoney(resp.copay)],
+        ['Deductible remaining', eligLiveMoney(resp.deductibleRemaining)],
+        ['Out-of-pocket remaining', eligLiveMoney(resp.outOfPocketRemaining)],
+      ];
+      if (resp.summary) rows.push(['Summary', resp.summary]);
+      var dl = el('dl', 'elig-live-fields');
+      dl.setAttribute('data-elig-section', 'live-fields');
+      css(dl, { display: 'grid', gridTemplateColumns: 'minmax(120px, auto) 1fr', gap: '6px 12px', margin: '0', fontSize: '13px' });
+      rows.forEach(function (r) {
+        var dt = el('dt', null, r[0]);
+        css(dt, { color: THEME.slate500, fontWeight: '600' });
+        var dd = el('dd', null, r[1]);
+        dd.setAttribute('data-field', r[0]);
+        css(dd, { margin: '0', color: THEME.slate900, overflowWrap: 'anywhere' });
+        dl.appendChild(dt);
+        dl.appendChild(dd);
+      });
+      body.appendChild(dl);
+    }
+    var ref = el('div', 'elig-failed-reference');
+    css(ref, { fontSize: '13px', color: THEME.slate500, overflowWrap: 'anywhere' });
+    ref.appendChild(document.createTextNode('Support reference '));
+    var refVal = el('span', null, chk.supportReference || '\u2014');
+    css(refVal, { fontFamily: THEME.mono, fontSize: '12px', color: THEME.slate900 });
+    ref.appendChild(refVal);
+    body.appendChild(ref);
+    return body;
+  }
+
+  // The slide-over shell: its OWN layer above whatever modal is open (the
+  // post-modal family replaces itself, so the panel can't be one of them).
+  // Covers the sidecar; light header with a close X; the body scrolls. Close
+  // (X, Escape, a click outside) returns to the modal underneath and puts
+  // focus back on the control that opened it. Shared: the demographics and
+  // discovery handoffs can open their own content in it.
+  //   opts: { title, describe: Node | null, body: Node, opener: Element | null, testId }
+  function openSlideOverPanel(opts) {
+    var opener = opts.opener || document.activeElement;
+    var overlay = el('div', 'slide-over-overlay');
+    css(overlay, {
+      position: 'fixed', inset: '0', background: 'rgba(15, 23, 42, 0.55)', zIndex: '1100',
+      display: 'flex', justifyContent: 'flex-end',
+    });
+    var panel = el('div', 'slide-over-panel');
+    if (opts.testId) panel.setAttribute('data-testid', opts.testId);
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-modal', 'true');
+    panel.setAttribute('aria-labelledby', 'slide-over-title');
+    var reduceMotion = typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    css(panel, {
+      background: '#fff', width: '100%', maxWidth: 'min(760px, 100%)', height: '100%', display: 'flex', flexDirection: 'column',
+      boxShadow: '-12px 0 32px rgba(0,0,0,0.22)', color: THEME.slate900,
+      transform: reduceMotion ? 'none' : 'translateX(100%)', transition: reduceMotion ? 'none' : 'transform 180ms ease-out',
+    });
+    var header = el('div', 'slide-over-header');
+    css(header, {
+      display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '12px',
+      padding: '12px 8px 12px 16px', background: THEME.inset, borderBottom: '1px solid ' + THEME.border, flex: 'none',
+    });
+    var headText = el('div');
+    css(headText, { minWidth: '0' });
+    var title = el('h2', null, opts.title);
+    title.id = 'slide-over-title';
+    css(title, { margin: '0', fontFamily: THEME.headingFont, fontSize: '16px', fontWeight: '600', color: THEME.slate900 });
+    headText.appendChild(title);
+    if (opts.describe) headText.appendChild(opts.describe);
+    var close = el('button', 'slide-over-close', '×');
+    close.type = 'button';
+    close.setAttribute('aria-label', 'Close');
+    css(close, {
+      width: '44px', height: '44px', flex: 'none', background: 'transparent', border: 'none', borderRadius: '8px',
+      fontSize: '22px', lineHeight: '1', color: THEME.slate500, cursor: 'pointer', fontFamily: 'inherit',
+    });
+    header.appendChild(headText);
+    header.appendChild(close);
+    var scroller = el('div', 'slide-over-body');
+    css(scroller, { flex: '1', minHeight: '0', overflowY: 'auto', padding: '16px' });
+    scroller.appendChild(opts.body);
+    panel.appendChild(header);
+    panel.appendChild(scroller);
+    overlay.appendChild(panel);
+
+    var closed = false;
+    function closePanel() {
+      if (closed) return;
+      closed = true;
+      deregister();
+      document.removeEventListener('keydown', onKey, true);
+      if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+      if (opener && typeof opener.focus === 'function' && document.contains(opener)) opener.focus();
+    }
+    // Capture phase, so Escape and Tab reach the panel and not the modal
+    // underneath (whose own handler would close it or trap focus there).
+    function onKey(e) {
+      if (document.body.lastElementChild !== overlay) return; // something opened above the panel
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closePanel();
+        return;
+      }
+      if (e.key === 'Tab') {
+        e.stopPropagation();
+        trapFocus(panel, e);
+      }
+    }
+    overlay.addEventListener('click', function (e) { if (e.target === overlay) closePanel(); });
+    close.addEventListener('click', closePanel);
+    document.addEventListener('keydown', onKey, true);
+    // 27B: a patient switch force-closes every open modal, this one included.
+    var deregister = registerModalCloser(closePanel);
+    document.body.appendChild(overlay);
+    if (!reduceMotion) {
+      // Next frame, so the transition runs from off-screen.
+      (window.requestAnimationFrame || window.setTimeout)(function () { panel.style.transform = 'none'; });
+    }
+    close.focus();
+    return { close: closePanel, panel: panel };
+  }
+
+  // ---- Demographic verification result panel (handoff 2026-12-06, step 2) --
+  // Spec 4.2, in the shared slide-over (its own THEME.inset header — Craig
+  // 2026-12-06 kept it over the spec's THEME.well). Close returns to the
+  // Demographic Data modal and puts focus back on View result.
+  //   header  title · check time · verification chip · "External
+  //           demographics service"
+  //   tiles   Verification · Fields checked · Differences · Last checked
+  //           (the previous verified check's date)
+  //   body    the differences table (Field / On file / Returned, the returned
+  //           value in the caution colour, and where FrontRunner's values
+  //           refresh) or, with none, the match message
+  //   history the dates of the verified demographics checks, from the RTV
+  //           History — date only, like the platform (Craig 2026-12-06,
+  //           item 3: EmbedVerificationHistory reads only CreateDate, and
+  //           lists successful checks only)
+  //   footer  the support reference, only when the check has one
+  // Sample values only, and only in the differences table (Craig 2026-12-06,
+  // item 7) — never in the header, tiles, history or a log.
+  function demographicsHistoryDates() {
+    return RTV_SEED_HISTORY.filter(function (h) {
+      return h.status === 'Completed' && String(h.services).split(/,\s*/).some(function (s) {
+        return /^Demographics\b/.test(s);
+      });
+    }).map(function (h) { return h.date; });
+  }
+  // YYYY-MM-DD in local time, comparable with the History dates.
+  function demographicsLocalDay(iso) {
+    var d = iso ? new Date(iso) : null;
+    if (!d || isNaN(d.getTime())) return null;
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  }
+  function demoPanelSection(titleText) {
+    var sec = el('section', 'demo-result-section');
+    var h = el('h3', null, titleText);
+    css(h, { margin: '0 0 8px', fontFamily: THEME.headingFont, fontSize: '14px', fontWeight: '600', color: THEME.slate900 });
+    sec.appendChild(h);
+    return sec;
+  }
+  function demographicsResultBody(chk) {
+    var body = el('div', 'demo-result-sections');
+    css(body, { display: 'flex', flexDirection: 'column', gap: '16px' });
+    var diffs = chk.differences || [];
+
+    // Tiles.
+    var tiles = el('div', 'demo-result-tiles');
+    css(tiles, { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: '8px' });
+    // Last checked: the verified check BEFORE this one (Craig 2026-12-06) —
+    // this check's own date is already in the header. This check's History
+    // row is the newest, so the previous one is the next date down.
+    var dates = demographicsHistoryDates();
+    var previous = dates.length > 1 ? (fmtRunDate(dates[1]) || dates[1]) : 'None';
+    // A recalled answer added no History row: the check before it is the
+    // newest stored check dated before the recalled one (gap 2).
+    if (chk.recalled) {
+      var day = demographicsLocalDay(chk.checkedAt);
+      var before = dates.filter(function (x) { return day && x < day; })[0];
+      previous = before ? (fmtRunDate(before) || before) : 'None';
+    }
+    [
+      ['Verification', 'Verified'],
+      ['Fields checked', String(chk.fieldsChecked)],
+      ['Differences', diffs.length ? String(diffs.length) : 'None'],
+      ['Last checked', previous],
+    ].forEach(function (t) {
+      var tile = el('div', 'demo-result-tile');
+      tile.setAttribute('data-tile', t[0]);
+      css(tile, { border: '1px solid ' + THEME.border, borderRadius: '8px', padding: '10px 12px', background: '#fff' });
+      var k = el('div', null, t[0]);
+      css(k, { fontSize: '12px', color: THEME.slate500, fontWeight: '600' });
+      var v = el('div', 'demo-result-tile-value', t[1]);
+      css(v, { fontSize: '16px', color: THEME.slate900, fontWeight: '600', marginTop: '2px' });
+      tile.appendChild(k);
+      tile.appendChild(v);
+      tiles.appendChild(tile);
+    });
+    body.appendChild(tiles);
+
+    // Differences, or the match message.
+    var diffSec = demoPanelSection('Differences');
+    if (diffs.length) {
+      var table = el('table', 'demo-result-diffs');
+      css(table, { width: '100%', borderCollapse: 'collapse', fontSize: '13px' });
+      var thead = el('thead');
+      var hr = el('tr');
+      ['Field', 'On file', 'Returned'].forEach(function (h) {
+        var th = el('th', null, h);
+        th.setAttribute('scope', 'col');
+        css(th, { textAlign: 'left', padding: '6px 8px', fontSize: '12px', color: THEME.slate500, fontWeight: '600', borderBottom: '1px solid ' + THEME.border });
+        hr.appendChild(th);
+      });
+      thead.appendChild(hr);
+      table.appendChild(thead);
+      var tbody = el('tbody');
+      diffs.forEach(function (d) {
+        var tr = el('tr');
+        tr.setAttribute('data-field', d.key);
+        var cells = [d.label, d.onFile || '—', d.returned || '—'];
+        cells.forEach(function (c, i) {
+          var td = el(i === 0 ? 'th' : 'td', null, c);
+          if (i === 0) td.setAttribute('scope', 'row');
+          css(td, {
+            textAlign: 'left', padding: '8px', verticalAlign: 'top', borderBottom: '1px solid ' + THEME.borderSoft,
+            fontWeight: i === 0 ? '600' : '400',
+            color: i === 2 ? THEME.amber : THEME.slate900,
+          });
+          if (i === 2) td.className = 'demo-result-returned';
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      });
+      table.appendChild(tbody);
+      diffSec.appendChild(table);
+      var note = el('p', 'demo-result-refresh-note',
+        'FrontRunner’s values refresh on the Demographic tab.');
+      css(note, { margin: '8px 0 0', fontSize: '12px', color: THEME.slate500 });
+      diffSec.appendChild(note);
+    } else {
+      var match = el('p', 'demo-result-match', 'All checked fields match the details on file.');
+      css(match, { margin: '0', fontSize: '13px', color: THEME.slate900 });
+      diffSec.appendChild(match);
+    }
+    body.appendChild(diffSec);
+
+    // Check history (date only).
+    var histSec = demoPanelSection('Check history');
+    if (dates.length) {
+      var list = el('ul', 'demo-result-history');
+      css(list, { listStyle: 'none', margin: '0', padding: '0' });
+      dates.forEach(function (dt) {
+        var li = el('li', null, fmtRunDate(dt) || dt);
+        css(li, { fontSize: '13px', padding: '6px 0', borderBottom: '1px solid ' + THEME.borderSoft, color: THEME.slate900 });
+        list.appendChild(li);
+      });
+      histSec.appendChild(list);
+    } else {
+      // Safety net (Craig 2026-12-06): not reachable today — the panel opens
+      // only after a verified check, which adds its own History row.
+      var none = el('p', null, 'No earlier checks on file.');
+      css(none, { margin: '0', fontSize: '13px', color: THEME.slate500 });
+      histSec.appendChild(none);
+    }
+    body.appendChild(histSec);
+
+    // Footer: the support reference.
+    if (chk.supportReference) {
+      var foot = el('p', 'demo-result-reference', 'Support reference ' + chk.supportReference);
+      css(foot, { margin: '0', paddingTop: '12px', borderTop: '1px solid ' + THEME.border, fontSize: '12px', color: THEME.slate500 });
+      body.appendChild(foot);
+    }
+    return body;
+  }
+  function openDemographicsResult(chk, opener) {
+    if (!chk || chk.result !== 'verified') return null;
+    var describe = el('div', 'demo-result-meta');
+    css(describe, { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginTop: '4px' });
+    var when = el('span', 'demo-result-checked', eligDayTime(chk.checkedAt));
+    css(when, { fontSize: '13px', color: THEME.slate500 });
+    describe.appendChild(when);
+    var chip = claimsChip('Verified', 'success');
+    chip.setAttribute('data-demo-result', 'verified');
+    describe.appendChild(chip);
+    var src = el('span', 'demo-result-source', 'External demographics service');
+    css(src, { fontSize: '13px', color: THEME.slate500, flexBasis: '100%' });
+    describe.appendChild(src);
+    // Gap 2: the panel says where a recalled answer came from (provenance,
+    // not an outcome — V2 styles it as a note, never a chip).
+    if (chk.recalled) {
+      var recallNote = el('span', 'demo-result-recalled', demographicsRecallNote(chk.checkedAt));
+      recallNote.setAttribute('role', 'note');
+      css(recallNote, { fontSize: '13px', color: THEME.slate900, flexBasis: '100%' });
+      describe.appendChild(recallNote);
+    }
+    return openSlideOverPanel({
+      title: 'Demographic verification result',
+      describe: describe,
+      body: demographicsResultBody(chk),
+      opener: opener,
+      testId: 'demographic-verification-result',
+    });
+  }
+
+  // ---- Insurance discovery result panel (discovery handoff, step 4) --------
+  // Spec 4.2, in the shared slide-over. The content follows the platform's
+  // DiscoveryRunSummary.tsx (origin/staging ef00fdba0), which V2's embed
+  // shows through DiscoveryResultDialog (RtvPanel.tsx):
+  //   header   title · run time · outcome chip (the platform's verdict words)
+  //   body     run reference · summary (word for word) · the platform's
+  //            callouts (search incomplete, no carriers searched, carriers
+  //            that did not respond) · five tiles · confirmed coverage cards ·
+  //            carriers searched without a match, with the uncounted-carriers
+  //            note · "withheld as questionable" (decision 8: not "Rules
+  //            triggered")
+  //   footer   support reference
+  // Opens only for a run that returned a search result (decision 4): a run
+  // with no coverage answer has nothing to show. Display only, never logged.
+  function discDuration(ms) {
+    if (ms == null) return '—';
+    return ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(1) + ' s';
+  }
+  function discHumanize(raw) {
+    var s = String(raw == null ? '' : raw).trim().replace(/_/g, ' ');
+    return s === '' ? 'Unknown' : s.charAt(0).toUpperCase() + s.slice(1);
+  }
+  // The verdict, as DiscoveryRunSummary words it, with a chip tone.
+  function discoveryResultVerdict(r) {
+    var truncated = !!(r.partialResult || r.rateLimited);
+    if (r.coveragesFound > 0) return { key: 'found', text: 'Coverage found', tone: 'success' };
+    if (truncated) return { key: 'incomplete', text: 'Search incomplete', tone: 'warning' };
+    if (!r.conclusive && r.payersChecked !== 0) return { key: 'inconclusive', text: 'No conclusive answer', tone: 'warning' };
+    return { key: 'none', text: 'No coverage found', tone: 'neutral' };
+  }
+  function discCallout(cls, titleText, bodyText, tone) {
+    var t = CLAIMS_TONES[tone];
+    var box = el('div', cls);
+    box.setAttribute('role', 'note');
+    css(box, { border: '1px solid ' + t[2], background: t[0], borderRadius: '8px', padding: '10px 12px' });
+    var h = el('p', null, titleText);
+    css(h, { margin: '0', fontSize: '13px', fontWeight: '600', color: t[1] });
+    var p = el('p', null, bodyText);
+    css(p, { margin: '4px 0 0', fontSize: '13px', color: t[1] });
+    box.appendChild(h);
+    box.appendChild(p);
+    return box;
+  }
+  function discoveryResultBody(r) {
+    var body = el('div', 'disc-result-sections');
+    css(body, { display: 'flex', flexDirection: 'column', gap: '16px' });
+    var truncated = !!(r.partialResult || r.rateLimited);
+    var found = r.coveragesFound > 0;
+    var nothingSearched = r.payersChecked === 0;
+    var errored = r.payersError || 0;
+    var inconclusiveFromErrors = !r.conclusive && !truncated && !nothingSearched && !found;
+    var cleanNoMatch = r.payersNegative == null ? null : Math.max(0, r.payersNegative - errored);
+    var searched = r.searchedPayers || [];
+    var discovered = r.discoveredPayers || [];
+    var unitemized = r.payersChecked == null ? 0 : Math.max(0, r.payersChecked - r.coveragesFound - searched.length);
+
+    if (r.runReference) {
+      var runRef = el('p', 'disc-result-run-ref', 'Run reference ' + r.runReference);
+      css(runRef, { margin: '0', fontSize: '13px', color: THEME.slate500 });
+      body.appendChild(runRef);
+    }
+    var summary = el('p', 'disc-result-summary', r.summary || '');
+    summary.setAttribute('role', 'status');
+    css(summary, { margin: '0', fontSize: '14px', color: THEME.slate900 });
+    body.appendChild(summary);
+
+    // The platform's callouts: a zero from a cut-short, empty or errored
+    // search is not evidence of no coverage, and is said so above the counts.
+    if (truncated) {
+      body.appendChild(discCallout('disc-result-truncated',
+        r.rateLimited ? 'Rate-limited before every carrier answered' : 'Stopped by the real-time time budget',
+        (r.cancelledCandidateCount > 0 ? r.cancelledCandidateCount + ' carrier(s) were cancelled in flight. ' : '') +
+          'This result is not a conclusive “no coverage” — re-run to complete the search.',
+        'warning'));
+    }
+    if (nothingSearched && !truncated) {
+      body.appendChild(discCallout('disc-result-no-carriers', 'No carriers were searched',
+        'Discovery found no carrier to query, so this run says nothing about whether the patient has coverage. ' +
+          'Confirm the patient’s address, date of birth and state, then check the client’s discovery configuration.',
+        'warning'));
+    }
+    if (inconclusiveFromErrors) {
+      body.appendChild(discCallout('disc-result-errors',
+        r.payersChecked != null && errored >= r.payersChecked
+          ? 'No carrier returned a usable answer'
+          : errored + ' carrier(s) did not respond',
+        'A carrier that errored never answered, so this is not a conclusive “no coverage”. ' +
+          'Re-run to cover the gap before recording this patient as uninsured.',
+        'warning'));
+    }
+
+    // Five tiles. No match excludes the errored carriers (the platform's
+    // cleanNoMatch), so the two tiles never overlap.
+    var tiles = el('div', 'disc-result-tiles');
+    css(tiles, { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(96px, 1fr))', gap: '8px' });
+    [
+      ['Carriers searched', r.payersChecked == null ? '—' : String(r.payersChecked), null],
+      ['Coverage found', String(r.coveragesFound || 0), found ? 'var(--success-fg)' : null],
+      ['No match', cleanNoMatch == null ? '—' : String(cleanNoMatch), null],
+      ['Errors', r.payersError == null ? '—' : String(r.payersError), errored > 0 ? 'var(--danger-fg)' : null],
+      ['Duration', discDuration(r.durationMs), null],
+    ].forEach(function (t) {
+      var tile = el('div', 'disc-result-tile');
+      tile.setAttribute('data-tile', t[0]);
+      css(tile, { border: '1px solid ' + THEME.border, borderRadius: '8px', padding: '10px 12px', background: '#fff' });
+      var k = el('div', null, t[0]);
+      css(k, { fontSize: '12px', color: THEME.slate500, fontWeight: '600' });
+      var v = el('div', 'disc-result-tile-value', t[1]);
+      css(v, { fontSize: '16px', color: t[2] || THEME.slate900, fontWeight: '600', marginTop: '2px' });
+      tile.appendChild(k);
+      tile.appendChild(v);
+      tiles.appendChild(tile);
+    });
+    body.appendChild(tiles);
+
+    // Confirmed coverage: one card per policy found.
+    if (discovered.length) {
+      var covSec = demoPanelSection('Confirmed coverage');
+      discovered.forEach(function (payer) {
+        var card = el('div', 'disc-result-coverage');
+        css(card, { border: '1px solid ' + THEME.border, borderRadius: '8px', padding: '12px', marginBottom: '8px' });
+        var top = el('div');
+        css(top, { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', marginBottom: '10px' });
+        var name = el('p', 'disc-result-carrier', payer.payerName || 'Unnamed carrier');
+        css(name, { margin: '0', fontSize: '14px', fontWeight: '600', color: THEME.slate900, minWidth: '0', overflowWrap: 'anywhere' });
+        top.appendChild(name);
+        var chips = el('div');
+        css(chips, { display: 'flex', gap: '6px', flexWrap: 'wrap' });
+        if (payer.cobOrder != null) {
+          chips.appendChild(claimsChip(payer.cobOrder === 1 ? 'Primary' : payer.cobOrder === 2 ? 'Secondary' : 'COB ' + payer.cobOrder, 'neutral'));
+        }
+        chips.appendChild(claimsChip(discHumanize(payer.status), /active/i.test(payer.status) ? 'success' : 'neutral'));
+        top.appendChild(chips);
+        card.appendChild(top);
+        var grid = el('dl', 'disc-result-fields');
+        css(grid, { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '10px', margin: '0' });
+        [
+          ['Plan', payer.planName],
+          ['Member ID', payer.memberId],
+          ['Coverage type', payer.coverageType],
+          ['Found via', payer.source ? discHumanize(payer.source) : null],
+          ['State', payer.state],
+          ['Confidence', payer.confidenceScore == null ? null : Math.round(payer.confidenceScore * 100) + '%'],
+        ].forEach(function (f) {
+          var wrap = el('div');
+          wrap.setAttribute('data-field', f[0]);
+          var dt = el('dt', null, f[0]);
+          css(dt, { fontSize: '12px', color: THEME.slate500, fontWeight: '600' });
+          var empty = f[1] == null || f[1] === '';
+          var dd = el('dd', null, empty ? '—' : String(f[1]));
+          css(dd, { margin: '2px 0 0', fontSize: '13px', color: empty ? THEME.slate500 : THEME.slate900, fontWeight: '500' });
+          wrap.appendChild(dt);
+          wrap.appendChild(dd);
+          grid.appendChild(wrap);
+        });
+        card.appendChild(grid);
+        covSec.appendChild(card);
+      });
+      body.appendChild(covSec);
+    }
+
+    // Carriers searched without a match, and the carriers counted but not
+    // itemized (decision 8).
+    if (searched.length || unitemized > 0) {
+      var noSec = demoPanelSection('Carriers searched without a match');
+      if (searched.length) {
+        var scroll = el('div');
+        css(scroll, { overflowX: 'auto', border: '1px solid ' + THEME.border, borderRadius: '8px' });
+        var table = el('table', 'disc-result-searched');
+        css(table, { width: '100%', borderCollapse: 'collapse', fontSize: '13px' });
+        var thead = el('thead');
+        var hr = el('tr');
+        ['Carrier', 'Result', 'Reason', 'Found via', 'Time'].forEach(function (h, i) {
+          var th = el('th', null, h);
+          th.setAttribute('scope', 'col');
+          css(th, {
+            textAlign: i === 4 ? 'right' : 'left', padding: '6px', fontSize: '12px', color: THEME.slate500,
+            fontWeight: '600', borderBottom: '1px solid ' + THEME.border, whiteSpace: 'nowrap',
+          });
+          hr.appendChild(th);
+        });
+        thead.appendChild(hr);
+        table.appendChild(thead);
+        var tbody = el('tbody');
+        searched.forEach(function (payer) {
+          var tr = el('tr');
+          tr.setAttribute('data-status', payer.status || '');
+          var carrier = el('th', null, payer.payerName || 'Unnamed carrier');
+          carrier.setAttribute('scope', 'row');
+          var resultCell = el('td');
+          resultCell.appendChild(claimsChip(discHumanize(payer.status), /error|timeout|fail/i.test(payer.status || '') ? 'danger' : 'neutral'));
+          var reason = el('td', null, (payer.reason && String(payer.reason).trim()) || '—');
+          var via = el('td', null, payer.source ? discHumanize(payer.source) : '—');
+          var time = el('td', null, discDuration(payer.responseTimeMs));
+          [carrier, resultCell, reason, via, time].forEach(function (td, i) {
+            css(td, {
+              textAlign: i === 4 ? 'right' : 'left', padding: '8px 6px', verticalAlign: 'top',
+              borderBottom: '1px solid ' + THEME.borderSoft, fontWeight: i === 0 ? '600' : '400',
+              fontSize: '12px',
+              color: i === 0 ? THEME.slate900 : THEME.slate500, whiteSpace: i === 4 ? 'nowrap' : 'normal',
+            });
+            tr.appendChild(td);
+          });
+          tbody.appendChild(tr);
+        });
+        table.appendChild(tbody);
+        scroll.appendChild(table);
+        noSec.appendChild(scroll);
+      }
+      if (unitemized > 0) {
+        var note = el('p', 'disc-result-unitemized',
+          unitemized + ' more carrier(s) were counted in the search but returned no itemized response — ' +
+            'typically an error or a cancelled request.');
+        css(note, { margin: '8px 0 0', fontSize: '12px', color: THEME.slate500, fontStyle: 'italic' });
+        noSec.appendChild(note);
+      }
+      body.appendChild(noSec);
+    }
+
+    if (r.questionableFiltered > 0) {
+      var withheld = el('p', 'disc-result-withheld', r.questionableFiltered + ' result(s) withheld as questionable');
+      css(withheld, { margin: '0', fontSize: '13px', color: THEME.slate500 });
+      body.appendChild(withheld);
+    }
+
+    if (r.traceId) {
+      var foot = el('p', 'disc-result-reference',
+        'Support reference ' + r.traceId + ' — quote this to find the run in the logs.');
+      css(foot, { margin: '0', paddingTop: '12px', borderTop: '1px solid ' + THEME.border, fontSize: '12px', color: THEME.slate500 });
+      body.appendChild(foot);
+    }
+    return body;
+  }
+  function openDiscoveryResult(last, opener) {
+    var r = last && last.result;
+    if (!r || (r.laneOutcome && r.laneOutcome !== 'result')) return null;
+    var verdict = discoveryResultVerdict(r);
+    var describe = el('div', 'disc-result-meta');
+    css(describe, { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginTop: '4px' });
+    var when = el('span', 'disc-result-ran', eligDayTime(last.finishedAt));
+    css(when, { fontSize: '13px', color: THEME.slate500 });
+    describe.appendChild(when);
+    var chip = claimsChip(verdict.text, verdict.tone);
+    chip.setAttribute('data-disc-result', verdict.key);
+    describe.appendChild(chip);
+    return openSlideOverPanel({
+      title: 'Insurance discovery result',
+      describe: describe,
+      body: discoveryResultBody(r),
+      opener: opener,
+      testId: 'insurance-discovery-result',
+    });
+  }
+
+  // "View response": one check in the Stored eligibility response panel.
+  function openStoredEligibilityResponse(chk, opener) {
+    if (!chk) return null;
+    var describe = el('div', 'elig-panel-meta');
+    css(describe, { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginTop: '4px' });
+    var when = el('span', 'elig-panel-checked', eligDayTime(chk.checkedAt));
+    css(when, { fontSize: '13px', color: THEME.slate500 });
+    describe.appendChild(when);
+    describe.appendChild(eligResultChip(chk.result));
+    var pol = el('span', 'elig-panel-policy', eligPolicyLabel(chk) +
+      (chk.dateOfService ? ' \u00B7 Date of service ' + fmtRunDate(chk.dateOfService) : ''));
+    css(pol, { fontSize: '13px', color: THEME.slate500, flexBasis: '100%' });
+    describe.appendChild(pol);
+    return openSlideOverPanel({
+      title: 'Stored eligibility response',
+      describe: describe,
+      body: eligPanelBody(chk),
+      opener: opener,
+      testId: 'stored-eligibility-response',
+    });
+  }
 
   function wireCards() {
     document.querySelectorAll('.card-grid .card').forEach(function (card) {
@@ -10502,8 +17725,8 @@
       // MRF-SIDECAR: nothing is loaded before a search (D-105), so the tip
       // describes the lookup rather than claiming rates are on file.
       'Rate Search': { color: GREEN, tip: 'MRF negotiated-rate lookup by code + provider' },
-      // 25B: amber while on the stale-possible nightly dataview, green once
-      // refreshed live; tip = the freshness stamp (shared with the card face).
+      // Green for a complete live read, amber when the list is incomplete or
+      // a re-read failed; tip = the freshness stamp (C-08, DS-08, DS-13).
       Appointments: appointmentsDotStatus(GREEN, AMBER),
     };
 
@@ -10638,7 +17861,12 @@
 
   function setCardCollapsed(card, collapsed) {
     if (!card) return;
+    var wasCollapsed = card.classList.contains('is-collapsed');
     card.classList.toggle('is-collapsed', collapsed);
+    // M7: opening the Claim Validation card is what reads claims (C-12
+    // trigger; D-174 reuse applies). Only a real collapsed -> open transition
+    // counts; a re-rendered card element starts without the class.
+    if (card.id === 'claim-validation-card' && wasCollapsed && !collapsed) claimsOnPanelOpened();
     var h2 = card.querySelector(':scope > h2');
     if (h2) h2.setAttribute('aria-expanded', String(!collapsed));
     if (card.id) cardCollapseState[card.id] = collapsed;
@@ -11093,6 +18321,10 @@
   }
   var MR_COLUMNS = {
     unknown_screening: Object.assign(mrCategory('stone'), { icon: '?' }),
+    // V2's fifth column (Craig 2026-12-07: the header follows V2's bucket):
+    // cyan, the one hue no other column or placement chip uses (vocab.ts
+    // BUCKET_HUES); V2's icon is a wallet.
+    true_self_pay: Object.assign(mrCategory('cyan'), { icon: '$' }),
     medicaid_eligible: Object.assign(mrCategory('teal'), { icon: '\u2713' }),
     aca_marketplace: Object.assign(mrCategory('violet'), { icon: '\u21C4' }),
     no_longer_eligible: Object.assign(mrCategory('pink'), { icon: '\u2715' }),
@@ -11100,6 +18332,7 @@
 
   var MR_NOTICES = {
     unknown_screening: 'Income unknown. Screening is needed before a program can be chosen.',
+    true_self_pay: 'Current coverage is a true self-pay plan and a visit is coming up. Start a new Medicaid application.',
     medicaid_eligible: 'Likely qualifies for Medicaid. Renew coverage before the deadline.',
     aca_marketplace: 'Over the Medicaid income limit. Marketplace coverage with a subsidy may fit.',
     no_longer_eligible: 'No longer eligible. Review the reason with the patient.',
@@ -11126,9 +18359,10 @@
   }
 
   // Channels as in the main product: Email, SMS, Portal (no Letter; Craig,
-  // 2026-10-26). Email and SMS send through frhc-platform's
-  // medicaidOutreachSend (email | sms | letter); it has no portal channel, so
-  // a Portal send fails as a contract gap. The three templates are the
+  // 2026-10-26). Every channel sends through patientCommunicationSend on the
+  // case, as V2's tab does (2026-12-07); a live envelope's `channels` says
+  // which can be sent and why not (V2's consent and contact checks). The
+  // three templates are the
   // sidecar's SAMPLE data: the product's template names are "Appointment
   // reminder (demo)" and "Medicaid renewal reminder (email)", and their bodies
   // are not confirmed.
@@ -11178,6 +18412,10 @@
       memberIdDraft: '',
       memberIdError: null,
       placementChoice: null,
+      placementNote: '',
+      placementReason: '',
+      startReason: 'renewal_due',
+      startDetail: '',
       dialog: null,
       comms: { channel: 'email', template: 'confirm', subject: '', message: null },
     };
@@ -11360,7 +18598,10 @@
     head.appendChild(el('h2', 'mr-head-title', label));
     var chip = placement && MR_PLACEMENT_CHIPS[placement];
     if (chip) {
-      var pill = mrChip(chip.label, 'mr-chip-onhead', chip.tip);
+      // V2's label: "Predicted" for a live patient, "Predicted placement"
+      // in its demo wording, which the sample data keeps.
+      var live = mrState && mrState.envelope && mrState.envelope.source === 'live';
+      var pill = mrChip(live && placement === 'predicted' ? 'Predicted' : chip.label, 'mr-chip-onhead', chip.tip);
       css(pill, { background: chip.bg, color: chip.fg, borderColor: chip.border });
       head.appendChild(pill);
     }
@@ -11369,9 +18610,19 @@
 
   // ---- The modal -------------------------------------------------------------
 
+  // A re-render rebuilds the tab, so it keeps focus on the control that had
+  // it (by id) — a late refresh (the FrontRunner re-pull after a check) must
+  // not drop the user's place.
   function mrRender() {
     var root = $('mr-root');
     if (!root || !mrState) return;
+    var active = document.activeElement;
+    var focusId = active && active.id && root.contains(active) ? active.id : null;
+    mrRenderTab(root);
+    if (focusId && document.activeElement !== $(focusId)) mrFocus(focusId);
+  }
+
+  function mrRenderTab(root) {
     while (root.firstChild) root.removeChild(root.firstChild);
 
     if (mrState.loading) {
@@ -11732,6 +18983,7 @@
   // ?medicaidSimulateFailure=1 makes a sample save fail, to review the error.
 
   var MR_COLUMN_LABELS = {
+    true_self_pay: 'True Self Pay / Application',
     medicaid_eligible: 'Medicaid Eligible',
     aca_marketplace: 'ACA / Marketplace Eligible',
     no_longer_eligible: 'No Longer Eligible',
@@ -11800,9 +19052,17 @@
     mrPostAction(s.action, s.payload).then(function (out) {
       if (mrState !== state || state.save !== s) return;
       if (out && out.ok) {
-        if (s.apply) s.apply(state.envelope.renewal, out);
         s.phase = 'saved';
         s.simulated = !!out.simulated;
+        if (s.simulated || !(state.envelope && state.envelope.source === 'live' && s.reread)) {
+          if (s.apply) s.apply(state.envelope.renewal, out);
+        } else {
+          // A live step save shows FrontRunner's values, never the tab's
+          // guess: drafts go, and the case is read again (V2's re-read).
+          state.drafts = {};
+          state.stepOpen = null;
+          mrLoad({ keepEnvelope: true });
+        }
       } else {
         s.phase = 'error';
         s.error = (out && out.error) || { code: 'unknown' };
@@ -11841,7 +19101,7 @@
       bar.setAttribute('role', 'group');
       bar.setAttribute('aria-label', 'Confirm change');
       text.textContent = s.question;
-      var yes = mrButton('Confirm', 'btn-primary', mrSaveRun);
+      var yes = mrButton(s.confirmLabel || 'Confirm', s.confirmTone === 'danger' ? 'mr-btn-danger' : 'btn-primary', mrSaveRun);
       yes.id = 'mr-save-confirm';
       var no = mrButton('Cancel', null, mrSaveClose);
       no.id = 'mr-save-cancel';
@@ -11866,15 +19126,21 @@
       bar.setAttribute('role', 'alert');
       var e = s.error || {};
       var partial = typeof e.completedWrites === 'number' && e.completedWrites > 0;
-      text.textContent = partial
-        ? 'Couldn’t save everything to FrontRunner. ' + e.completedWrites + ' of ' + e.totalWrites +
-          ' changes were saved; open the case in FrontRunner to check.'
-        : 'Couldn’t save to FrontRunner. Nothing was changed.';
-      var why = e.code === 'not_available' ? 'This action isn’t connected to FrontRunner yet.'
-        : e.code === 'invalid_input' && e.message ? e.message
+      // V2's wording for a message the transport did not deliver (the send
+      // reached FrontRunner, so "Nothing was changed" would be untrue).
+      text.textContent = e.code === 'delivery_failed' && e.message ? e.message
+        : partial
+          ? 'Couldn’t save everything to FrontRunner. ' + e.completedWrites + ' of ' + e.totalWrites +
+            ' changes were saved; open the case in FrontRunner to check.'
+          : 'Couldn’t save to FrontRunner. Nothing was changed.';
+      var why = e.code === 'not_available' || e.code === 'not_connected' ? 'This action isn’t connected to FrontRunner yet.'
+        : (e.code === 'invalid_input' || e.code === 'read_failed') && e.message ? e.message
         : e.code === 'not_configured' ? 'Live Medicaid data isn’t connected in this build.'
         : e.code === 'no_case' ? 'This patient has no case in FrontRunner.'
-        : e.code === 'simulated_failure' ? 'Simulated failure (sample data).' : null;
+        : e.code === 'simulated_failure' ? 'Simulated failure (sample data).'
+        // The product's own refusal (consent, contact, subject, a case rule),
+        // shown as V2 shows it (decision Q1).
+        : e.reason && e.code !== 'delivery_failed' ? e.reason : null;
       if (why) bar.appendChild(el('div', 'mr-savebar-detail', why));
       var again = mrButton('Try again', 'btn-primary', mrSaveRun);
       again.id = 'mr-save-retry';
@@ -11894,7 +19160,7 @@
 
   // A native checkbox in a 44px label: role "checkbox", named by its text,
   // Space toggles it.
-  function mrTick(id, label, checked, disabled, onChange) {
+  function mrTick(id, label, checked, disabled, onChange, note) {
     var wrap = el('label', 'mr-tick' + (disabled ? ' is-readonly' : ''));
     wrap.setAttribute('for', id);
     var box = el('input', 'mr-tick-box');
@@ -11904,7 +19170,9 @@
     box.disabled = !!disabled;
     if (onChange) box.addEventListener('change', function () { onChange(box.checked); });
     wrap.appendChild(box);
-    wrap.appendChild(el('span', 'mr-tick-label', label));
+    var text = el('span', 'mr-tick-label', label);
+    if (note) text.appendChild(el('span', 'mr-muted', ' (' + note + ')'));
+    wrap.appendChild(text);
     return wrap;
   }
 
@@ -11949,24 +19217,57 @@
 
   // ---- Case and assignee controls --------------------------------------------
 
-  function mrCaseControls(r) {
-    if (!r.case) {
-      var start = mrButton('Start case', 'btn-primary', function () {
-        mrAsk({
-          question: 'Start a Medicaid renewal case for ' + mrFirstName() + '?',
-          action: 'startCase',
-          payload: {},
-          returnFocus: 'mr-start-case',
-          apply: function (rn) {
+  // V2's Start case (FR-4351 W1): a Reason (default Renewal due) and an
+  // optional Detail. Offered with no case, or for a case never started
+  // (`startCase.allowed`, V2's canStartCase); sample envelopes carry no
+  // `startCase`, so there it is offered only without a case.
+  var MR_START_REASONS = [
+    { id: 'renewal_due', label: 'Renewal due' },
+    { id: 'patient_outreach', label: 'Patient outreach' },
+    { id: 'document_follow_up', label: 'Document follow-up' },
+    { id: 'data_correction', label: 'Data correction' },
+    { id: 'other', label: 'Other' },
+  ];
+
+  function mrStartCaseControls(r) {
+    var sc = r.startCase || { allowed: !r.case, connected: true };
+    if (!sc.allowed) return [];
+    if (!sc.connected) {
+      var na = el('p', 'mr-footnote', 'This action isn’t connected to FrontRunner yet.');
+      na.id = 'mr-start-case-unavailable';
+      return [na];
+    }
+    var out = [];
+    out.push(mrSelect('mr-start-reason', 'Reason', MR_START_REASONS, mrState.startReason, function (v) { mrState.startReason = v; }));
+    var detail = mrTextField('mr-start-detail', 'Detail (optional)', mrState.startDetail, {}, function (v) { mrState.startDetail = v; });
+    detail.querySelector('input').maxLength = 200;
+    out.push(detail);
+    var start = mrButton('Start case', 'btn-primary', function () {
+      var hadCase = !!r.case;
+      mrAsk({
+        question: 'Start a Medicaid renewal case for ' + mrFirstName() + '?',
+        action: 'startCase',
+        payload: { reason: mrState.startReason || 'renewal_due', detail: (mrState.startDetail || '').trim() || null },
+        returnFocus: 'mr-start-case',
+        apply: function (rn) {
+          if (!hadCase) {
             rn.case = { id: 'sample-started', stage: 'not_started', statusLabel: 'Not Started', assignee: null, caseStatus: 'new' };
             rn.outreach = { status: 'ok', attempts: [] };
-          },
-        });
+          }
+          if (rn.startCase) rn.startCase = { allowed: false, connected: true };
+          mrState.startReason = 'renewal_due';
+          mrState.startDetail = '';
+        },
       });
-      start.id = 'mr-start-case';
-      start.disabled = mrBusy();
-      return [start];
-    }
+    });
+    start.id = 'mr-start-case';
+    start.disabled = mrBusy();
+    out.push(start);
+    return out;
+  }
+
+  function mrCaseControls(r) {
+    if (!r.case) return mrStartCaseControls(r);
     var current = r.case.caseStatus || '';
     var opts = MR_CASE_STATUSES.slice();
     if (!current) opts.unshift({ id: '', label: 'Not available' });
@@ -11982,29 +19283,41 @@
       });
     });
     sel.querySelector('select').disabled = mrBusy();
-    return [sel];
+    return [sel].concat(mrStartCaseControls(r));
   }
 
+  // V2's Assign to (FR-4351 W3): the hub's staff list (live: RenewalCasesRead
+  // assignees, `{ id, name }`; samples: names). Unassigned first, then the
+  // current assignee when the list lacks them, then the list.
   function mrAssigneeControls(r) {
     if (!r.case) return [];
-    var options = Array.isArray(r.case.assigneeOptions) ? r.case.assigneeOptions : [];
-    if (!options.length) return [el('p', 'mr-footnote', 'Staff list not available yet.')];
+    if (r.case.assigneeOptionsError) return [el('p', 'mr-footnote', 'Couldn’t load the staff list.')];
+    var options = (Array.isArray(r.case.assigneeOptions) ? r.case.assigneeOptions : []).map(function (o) {
+      return typeof o === 'string' ? { id: o, name: o } : o;
+    });
+    if (!options.length && !r.case.assigneeUserId) return [el('p', 'mr-footnote', 'Staff list not available yet.')];
     var currentName = r.case.assignee && r.case.assignee.name ? r.case.assignee.name : '';
-    var names = options.slice();
-    if (currentName && names.indexOf(currentName) < 0) names.unshift(currentName);
-    var opts = names.map(function (n) { return { id: n, label: n }; });
-    if (!currentName) opts.unshift({ id: '', label: 'Unassigned' });
-    var sel = mrSelect('mr-assignee', 'Assign to', opts, currentName, function (v) {
-      if (!v || v === currentName) return;
+    var current = r.case.assigneeUserId || (currentName && options.some(function (o) { return o.id === currentName; }) ? currentName : '');
+    var opts = [{ id: '', label: 'Unassigned' }];
+    if (current && !options.some(function (o) { return o.id === current; })) opts.push({ id: current, label: currentName || current });
+    else if (!current && currentName) opts.push({ id: currentName, label: currentName });
+    options.forEach(function (o) { opts.push({ id: o.id, label: o.name }); });
+    var selected = current || currentName;
+    var sel = mrSelect('mr-assignee', 'Assign to', opts, selected, function (v) {
+      if (v === selected) return;
+      var name = (opts.filter(function (o) { return o.id === v; })[0] || {}).label || v;
       mrAsk({
-        question: 'Assign this case to ' + v + '?',
+        question: v ? 'Assign this case to ' + name + '?' : 'Unassign this case?',
         action: 'assignee',
-        payload: { name: v },
+        payload: { userId: v || null, name: v ? name : null },
         returnFocus: 'mr-assignee',
-        apply: function (rn) { rn.case.assignee = { name: v }; },
+        apply: function (rn) {
+          rn.case.assignee = { name: v ? name : null };
+          if ('assigneeUserId' in rn.case) rn.case.assigneeUserId = v || null;
+        },
       });
     });
-    sel.querySelector('select').disabled = mrBusy();
+    sel.querySelector('select').disabled = mrBusy() || !!r.case.closed;
     return [sel];
   }
 
@@ -12012,6 +19325,12 @@
 
   var MR_MEMBER_ID = /^A[0-9]{8}$/;
 
+  // The member ID fix, as V2 builds it (FR-4351 W12; Craig 2026-12-05: V2's
+  // build is the rule, superseding D-337): the corrected ID, checked as "the
+  // letter A followed by eight digits", saved through the tab's own save
+  // pattern. Live, the server runs medicaidCaseMemberIdFix: FrontRunner's
+  // Medicaid coverage plus the case's copy, in one transaction; athena is not
+  // written. Sample data writes nothing and says so.
   function mrMemberIdFix(warn) {
     var errId = 'mr-member-id-error';
     var form = el('div', 'mr-member-fix');
@@ -12038,6 +19357,8 @@
         payload: { value: v },
         returnFocus: 'mr-member-id-save',
         apply: function (rn) {
+          // V2 clears the warning when its re-read no longer flags the ID;
+          // the tab's local copy does the same once the save lands.
           rn.memberId = { value: v, flagged: false, message: null };
           mrState.memberIdDraft = '';
         },
@@ -12049,11 +19370,85 @@
     warn.appendChild(form);
   }
 
+
   // ---- Confirm placement -------------------------------------------------------
 
+  var MR_INELIGIBILITY_REASONS = [
+    { id: 'aged_out_medicare', label: 'Aged out (65+ / Medicare)' },
+    { id: 'over_income', label: 'Over income' },
+    { id: 'moved_out_of_state', label: 'Moved out of state / residency change' },
+    { id: 'immigration_status_change', label: 'Immigration/citizenship status change' },
+    { id: 'household_change', label: 'Household composition change' },
+    { id: 'failure_to_renew', label: 'Failure to renew / paperwork lapse' },
+  ];
+
+  // V2's Confirm placement (FR-4351 W4): only the columns V2 offers from here
+  // (`placementTargets`, its placementTargets / resolveDropIntent), the
+  // outcome it records, an optional Ineligibility reason for an off-Medicaid
+  // column and an optional Note. Sample envelopes carry no targets and keep
+  // the earlier all-columns picker.
   function mrRenderPlacement(b, r) {
+    var targets = Array.isArray(r.placementTargets) ? r.placementTargets : null;
+    if (targets) {
+      if (r.startCase && !r.startCase.connected) {
+        b.appendChild(el('p', 'mr-muted', 'This action isn’t connected to FrontRunner yet.'));
+        return;
+      }
+      if (!targets.length) {
+        b.appendChild(el('p', 'mr-muted', 'No other column can be recorded from here. To correct a recorded outcome, open the case in FrontRunner.'));
+        return;
+      }
+      var target = targets.filter(function (t) { return t.bucket === mrState.placementChoice; })[0] || targets[0];
+      b.appendChild(el('p', 'mr-muted', 'Choose the board column for this patient. Confirming records it as staff confirmed' +
+        (r.case ? '' : ', and starts a case for the patient first') + '.'));
+      b.appendChild(mrSelect('mr-placement-col', 'Board column', targets.map(function (t) {
+        return { id: t.bucket, label: MR_COLUMN_LABELS[t.bucket] || t.bucket };
+      }), target.bucket, function (v) {
+        mrState.placementChoice = v;
+        mrState.placementReason = '';
+        mrRender();
+        var again = $('mr-placement-col');
+        if (again) again.focus();
+      }));
+      b.appendChild(el('p', 'mr-footnote', 'Records “' + target.outcomeLabel + '”.'));
+      if (target.offMedicaid) {
+        b.appendChild(mrSelect('mr-placement-reason', 'Ineligibility reason (optional)',
+          [{ id: '', label: 'None' }].concat(MR_INELIGIBILITY_REASONS), mrState.placementReason, function (v) { mrState.placementReason = v; }));
+      }
+      var noteField = mrTextField('mr-placement-note', 'Note (optional)', mrState.placementNote, {}, function (v) { mrState.placementNote = v; });
+      noteField.querySelector('input').maxLength = 500;
+      b.appendChild(noteField);
+      var goLive = mrButton('Confirm placement', 'btn-primary', function () {
+        var col = target.bucket;
+        mrAsk({
+          question: 'Confirm placement in ' + (MR_COLUMN_LABELS[col] || col) + '?',
+          action: 'confirmPlacement',
+          payload: {
+            column: col,
+            note: (mrState.placementNote || '').trim() || null,
+            ineligibilityReason: target.offMedicaid && mrState.placementReason ? mrState.placementReason : null,
+          },
+          returnFocus: 'mr-placement-go',
+          apply: function (rn) {
+            rn.column = col;
+            rn.columnLabel = MR_COLUMN_LABELS[col];
+            rn.placement = 'staff_confirmed';
+            rn.result = { key: 'staff_confirmed', label: 'Staff-recorded outcome' };
+            mrState.placementChoice = null;
+            mrState.placementNote = '';
+            mrState.placementReason = '';
+          },
+        });
+      });
+      goLive.id = 'mr-placement-go';
+      goLive.disabled = mrBusy();
+      b.appendChild(goLive);
+      return;
+    }
     var choice = mrState.placementChoice || r.column;
-    var opts = Object.keys(MR_COLUMN_LABELS).map(function (k) { return { id: k, label: MR_COLUMN_LABELS[k] }; });
+    // True Self Pay is placed by the server, never confirmed into (V2).
+    var opts = Object.keys(MR_COLUMN_LABELS).filter(function (k) { return k !== 'true_self_pay'; })
+      .map(function (k) { return { id: k, label: MR_COLUMN_LABELS[k] }; });
     b.appendChild(el('p', 'mr-muted', 'Choose the board column for this patient. Confirming records it as staff confirmed.'));
     b.appendChild(mrSelect('mr-placement-col', 'Board column', opts, choice, function (v) {
       mrState.placementChoice = v;
@@ -12121,6 +19516,7 @@
         question: 'Save step ' + pos + ' and move to step ' + (pos + 1) + '?',
         action: 'saveStep',
         payload: payloadFn(),
+        reread: true,
         returnFocus: 'mr-step-panel',
         apply: function (rn) {
           applyFn(rn.case.stepDetail);
@@ -12147,6 +19543,28 @@
     }
     var ro = !isCurrent;
     if (isDone) panel.appendChild(el('p', 'mr-step-done', 'This step is done. To change it, open the case in FrontRunner.'));
+    // A live case's step reads (V2's step panel): a failed read is shown as
+    // such, with Try again, never filled.
+    var readFailed = function () {
+      var box = el('div', 'mr-step-read-error');
+      box.id = 'mr-step-read-error';
+      box.appendChild(el('p', 'mr-muted', 'Couldn’t load this step from FrontRunner.'));
+      box.appendChild(mrButton('Try again', null, function () { mrLoad({ keepEnvelope: true }); }));
+      panel.appendChild(box);
+    };
+    if (d.error) { readFailed(); return; }
+    var lockNote = function (locked, k) { return locked && locked[k] ? 'verified automatically' : null; };
+    var activityList = function (acts) {
+      var ul = el('ul', 'mr-log');
+      ul.id = 'mr-step-activities';
+      acts.forEach(function (a) {
+        var li = el('li', 'mr-pdf-row');
+        li.appendChild(el('span', 'mr-log-main', a.label));
+        li.appendChild(a.done ? mrChip('Done', 'mr-chip-success') : mrChip('Not yet', 'mr-chip-neutral'));
+        ul.appendChild(li);
+      });
+      panel.appendChild(ul);
+    };
     var draft = ro ? null : mrDraft(pos, d);
     var actions = el('div', 'mr-actions');
 
@@ -12159,11 +19577,11 @@
       [['demographics', 'I approved the demographics information'],
         ['insurance', 'I approved the insurance information'],
         ['financial', 'I approved the financial information']].forEach(function (x) {
-        group1.appendChild(mrTick('mr-s1-' + x[0], x[1], t1[x[0]], ro, function (v) {
+        group1.appendChild(mrTick('mr-s1-' + x[0], x[1], t1[x[0]], ro || !!(d.verify.locked && d.verify.locked[x[0]]), function (v) {
           draft.ticks[x[0]] = v;
           var save = $('mr-step-save');
           if (save) save.disabled = !(draft.ticks.demographics && draft.ticks.insurance && draft.ticks.financial) || mrBusy();
-        }));
+        }, lockNote(d.verify.locked, x[0])));
       });
       panel.appendChild(group1);
       var checks = el('div', 'mr-actions');
@@ -12184,7 +19602,13 @@
     }
 
     if (pos === 2) {
+      if (d.programs.error) { readFailed(); return; }
       var items = d.programs.items;
+      if (!ro && d.live && !items.length) {
+        panel.appendChild(el('p', 'mr-muted', 'No state programs are set up for this patient’s state. Choose the programs in FrontRunner.'));
+        panel.appendChild(mrOpenInFrontRunner('The full program list and plan details are in FrontRunner.'));
+        return;
+      }
       var selected = ro ? d.programs.selected : draft.selected;
       if (ro) {
         var chosen = items.filter(function (it) { return selected.indexOf(it.code) >= 0; });
@@ -12214,8 +19638,10 @@
         group2.setAttribute('aria-label', 'Programs');
         var count = el('p', 'mr-muted', draft.selected.length + ' selected');
         count.setAttribute('aria-live', 'polite');
-        items.filter(function (it) { return draft.filter === 'all' || it.group === draft.filter; }).forEach(function (it) {
-          group2.appendChild(mrTick('mr-s2-' + it.code, it.name + ' (' + it.code + ')', draft.selected.indexOf(it.code) >= 0, false, function (v) {
+        var shownItems = items.filter(function (it) { return draft.filter === 'all' || it.group === draft.filter; });
+        if (!shownItems.length) group2.appendChild(el('p', 'mr-muted', 'No programs match this filter.'));
+        shownItems.forEach(function (it) {
+          group2.appendChild(mrTick('mr-s2-' + it.code, d.live ? it.name : it.name + ' (' + it.code + ')', draft.selected.indexOf(it.code) >= 0, false, function (v) {
             var i = draft.selected.indexOf(it.code);
             if (v && i < 0) draft.selected.push(it.code);
             if (!v && i >= 0) draft.selected.splice(i, 1);
@@ -12236,18 +19662,23 @@
     }
 
     if (pos === 3) {
+      if (d.documents.error) { readFailed(); return; }
       var docs = d.documents.items;
+      if (!docs.length) panel.appendChild(el('p', 'mr-muted', 'No documents are on this case’s checklist yet.'));
       var rec = ro ? null : draft.received;
-      var allIn = function () { return docs.every(function (it) { return rec[it.id]; }); };
+      // Every item counts (the server's rule: no "required" column).
+      var allIn = function () { return docs.length > 0 && docs.every(function (it) { return rec[it.id]; }); };
       var group3 = el('div', 'mr-ticks');
       group3.setAttribute('role', 'group');
       group3.setAttribute('aria-label', 'Required documents received');
       docs.forEach(function (it) {
-        group3.appendChild(mrTick('mr-s3-' + it.id, it.label + ' received', ro ? it.received : rec[it.id], ro, function (v) {
+        // An item with a file is received already; only the rest are ticked.
+        var files = it.files || 0;
+        group3.appendChild(mrTick('mr-s3-' + it.id, it.label + ' received', ro ? it.received : rec[it.id], ro || files > 0, function (v) {
           rec[it.id] = v;
           var save = $('mr-step-save');
           if (save) save.disabled = !allIn() || mrBusy();
-        }));
+        }, files > 0 ? files + ' file' + (files === 1 ? '' : 's') + ' on file' : null));
       });
       panel.appendChild(group3);
       if (!ro) {
@@ -12263,6 +19694,7 @@
             question: 'Add “' + label + '” to the required documents?',
             action: 'addDocument',
             payload: { label: label },
+            reread: true,
             returnFocus: 'mr-s3-new',
             apply: function (rn) {
               var id = 'added-' + (rn.case.stepDetail.documents.items.length + 1);
@@ -12293,11 +19725,11 @@
       group4.setAttribute('aria-label', 'Work requirement checks');
       [['reviewed', 'I reviewed the work-requirement evidence'],
         ['confirmed', 'I confirmed compliance or an exemption']].forEach(function (x) {
-        group4.appendChild(mrTick('mr-s4-' + x[0], x[1], t4[x[0]], ro, function (v) {
+        group4.appendChild(mrTick('mr-s4-' + x[0], x[1], t4[x[0]], ro || !!(d.workreq.locked && d.workreq.locked[x[0]]), function (v) {
           draft.ticks[x[0]] = v;
           var save = $('mr-step-save');
           if (save) save.disabled = !(draft.ticks.reviewed && draft.ticks.confirmed) || mrBusy();
-        }));
+        }, lockNote(d.workreq.locked, x[0])));
       });
       panel.appendChild(group4);
       if (!ro) {
@@ -12307,6 +19739,13 @@
         panel.appendChild(actions);
       }
       panel.appendChild(mrOpenInFrontRunner('Replacing the determination, evidence documents, hours and the state submission package are in FrontRunner.'));
+      return;
+    }
+
+    if (pos === 5 && d.prepare.activities) {
+      activityList(d.prepare.activities);
+      if (!ro) panel.appendChild(el('p', 'mr-muted', 'This step finishes on its own once the application is handled in FrontRunner: a state form completed or sent to the patient, or every selected program’s application PDF generated.'));
+      panel.appendChild(mrOpenInFrontRunner('Generate, preview, download and print the forms in FrontRunner.'));
       return;
     }
 
@@ -12326,8 +19765,12 @@
     }
 
     if (pos === 6) {
-      panel.appendChild(mrKv([['Attestation', d.submit.attestation || '—'], ['Packet', d.submit.packet || '—']]));
-      if (ro) {
+      if (d.submit.activities) activityList(d.submit.activities);
+      else panel.appendChild(mrKv([['Attestation', d.submit.attestation || '—'], ['Packet', d.submit.packet || '—']]));
+      if (ro && d.submit.activities) {
+        // A live case's confirmation number and note are not in a read the
+        // sidecar makes; FrontRunner shows them.
+      } else if (ro) {
         panel.appendChild(mrKv([
           ['State case / confirmation #', d.submit.confirmation || '—'],
           ['Submission note', d.submit.note || '—'],
@@ -12344,6 +19787,7 @@
             question: 'Record the submission and move to step 7?',
             action: 'recordSubmission',
             payload: { confirmation: conf, note: note },
+            reread: true,
             returnFocus: 'mr-step-panel',
             apply: function (rn) {
               rn.case.stepDetail.submit.confirmation = conf;
@@ -12380,10 +19824,10 @@
     [['checkedStatus', 'I checked the state case status'],
       ['answeredRequests', 'I answered the state’s information requests'],
       ['reviewedServices', 'I reviewed the available services with the patient']].forEach(function (x) {
-      group7.appendChild(mrTick('mr-s7-' + x[0], x[1], draft.checks[x[0]], false, function (v) {
+      group7.appendChild(mrTick('mr-s7-' + x[0], x[1], draft.checks[x[0]], !!(saved7.locked && saved7.locked[x[0]]), function (v) {
         draft.checks[x[0]] = v;
         refresh7();
-      }));
+      }, lockNote(saved7.locked, x[0])));
     });
     panel.appendChild(group7);
     var fs = el('fieldset', 'mr-radios');
@@ -12396,6 +19840,8 @@
       radio.name = 'mr-s7-decision';
       radio.id = 'mr-s7-' + x[0];
       radio.checked = draft.decision === x[0];
+      // A decision FrontRunner already holds is not changed here (V2).
+      radio.disabled = !!saved7.decided;
       radio.addEventListener('change', function () { if (radio.checked) { draft.decision = x[0]; refresh7(); } });
       lab.appendChild(radio);
       lab.appendChild(el('span', 'mr-tick-label', x[1]));
@@ -12412,6 +19858,7 @@
         question: 'Save the follow-up and decision?',
         action: 'followUp',
         payload: snap,
+        reread: true,
         returnFocus: 'mr-step-panel',
         apply: function (rn) { rn.case.stepDetail.decision = snap; },
       });
@@ -12425,22 +19872,51 @@
 
   // ---- Step 1 dialogs (in the sidecar) ------------------------------------------
 
+  // V2's names for the two checks (MedicaidRenewalStepOne.tsx, CHECK_NAMES).
+  var MR_CHECK_NAMES = { demographics: 'Check Demographics', eligibility: 'Check Eligibility' };
+
   function mrOpenDialog(kind, returnFocus) {
     if (mrBusy()) return;
     if (mrState.save && mrState.save.scope === 'tab' && mrState.save.phase !== 'saving') mrState.save = null;
-    mrState.dialog = { kind: kind, returnFocus: returnFocus, result: null, draft: { payer: '', memberId: '', group: '', effectiveDate: '' } };
+    mrState.dialog = { kind: kind, returnFocus: returnFocus, phase: 'confirm', text: null };
     mrRender();
-    var first = document.querySelector('#mr-dialog input, #mr-dialog button');
+    var first = document.querySelector('#mr-dialog button');
     if (first) first.focus();
   }
 
   function mrCloseDialog() {
-    if (mrBusy()) return;
     var dlg = mrState.dialog;
+    // A running check can't be closed (V2: the dialog is busy).
+    if (mrBusy() || (dlg && dlg.phase === 'running')) return;
     mrState.dialog = null;
-    if (mrState.save && mrState.save.scope === 'dialog') mrState.save = null;
     mrRender();
     if (dlg && dlg.returnFocus) mrFocus(dlg.returnFocus);
+  }
+
+  // Runs the dialog's check through the embed's own check (stepOneCheckRun),
+  // then reads a live case again, as V2's onAfterRun does.
+  function mrRunStepOneCheck(dlg) {
+    var state = mrState;
+    dlg.phase = 'running';
+    dlg.text = null;
+    mrRender();
+    mrFocus('mr-check-status');
+    stepOneCheckRun(dlg.kind).then(function (res) {
+      if (mrState !== state || state.dialog !== dlg) return;
+      var name = MR_CHECK_NAMES[dlg.kind];
+      if (!res) {
+        dlg.phase = 'confirm';
+      } else if (res.ok) {
+        dlg.phase = 'done';
+        dlg.text = res.coverage ? name + ' finished: ' + res.coverage + '.' : name + ' finished.';
+      } else {
+        dlg.phase = 'failed';
+        dlg.text = res.text;
+      }
+      if (state.envelope && state.envelope.source === 'live') mrLoad({ keepEnvelope: true });
+      else mrRender();
+      mrFocus('mr-check-status');
+    });
   }
 
   function mrRenderDialog(root, r) {
@@ -12454,82 +19930,47 @@
     box.setAttribute('role', 'dialog');
     box.setAttribute('aria-modal', 'true');
     box.setAttribute('aria-labelledby', 'mr-dialog-title');
-    var bar = mrSaveBar('dialog');
-    if (bar) box.appendChild(bar);
     box.appendChild(el('h3', 'mr-dialog-title', titles[dlg.kind]));
     box.lastChild.id = 'mr-dialog-title';
     var actions = el('div', 'mr-actions');
 
-    if (dlg.kind === 'demographics' || dlg.kind === 'eligibility') {
-      var check = verify.checks[dlg.kind];
-      box.appendChild(el('p', 'mr-why-lead', dlg.kind === 'demographics'
-        ? 'Run the vendor demographics check for this patient.'
-        : 'Real-time 270/271 on the patient’s current coverage, for today.'));
-      var rows = [['Source', dlg.kind === 'demographics' ? 'Vendor demographics check' : 'Real-time eligibility (270/271)']];
-      if (dlg.kind === 'eligibility') rows.push(['Plan', check.plan || '—']);
-      rows.push([dlg.kind === 'demographics' ? 'Last run' : 'Last check', mrFormatDate(check.lastRun) || 'Never']);
-      box.appendChild(mrKv(rows));
-      if (dlg.result) {
-        box.appendChild(el('div', 'mr-caps', 'Sample result'));
-        box.appendChild(mrKv(dlg.result.map(function (x) { return [x.label, x.value]; })));
-      }
-      var run = mrButton(dlg.kind === 'demographics' ? 'Run demographics check' : 'Run eligibility check', 'btn-primary', function () {
-        mrAsk({
-          scope: 'dialog',
-          question: dlg.kind === 'demographics' ? 'Run the demographics check now?' : 'Run the eligibility check now?',
-          action: dlg.kind === 'demographics' ? 'checkDemographics' : 'checkEligibility',
-          payload: {},
-          returnFocus: 'mr-dialog-run',
-          apply: function (rn, out) {
-            // A real result's fields come from the platform (a gap); only a
-            // sample run shows the labelled sample result.
-            if (out.simulated) dlg.result = check.result;
-          },
-        });
-      });
-      run.id = 'mr-dialog-run';
-      run.disabled = mrBusy();
-      actions.appendChild(run);
-      var close = mrButton('Close', null, mrCloseDialog);
-      close.id = 'mr-dialog-close';
-      close.disabled = mrBusy();
-      actions.appendChild(close);
+    if (dlg.kind === 'insurance') {
+      // V2: Replace insurance is not connected; the dialog says so (SAVE_COPY.notConnected).
+      var na = el('p', 'mr-why-lead', 'This action isn\u2019t connected to FrontRunner yet.');
+      na.id = 'mr-dialog-not-connected';
+      box.appendChild(na);
+      var closeIns = mrButton('Close', null, mrCloseDialog);
+      closeIns.id = 'mr-dialog-close';
+      actions.appendChild(closeIns);
     } else {
-      var dr = dlg.draft;
-      box.appendChild(el('p', 'mr-why-lead', 'The previous primary is terminated as of the new effective date, then the new coverage becomes primary as of the new effective date, then eligibility is checked on the new coverage.'));
-      var ready = function () { return !!(dr.payer.trim() && /^\d{4}-\d{2}-\d{2}$/.test(dr.effectiveDate)); };
-      var refresh = function () {
-        var s = $('mr-dialog-run');
-        if (s) s.disabled = !ready() || mrBusy();
-      };
-      box.appendChild(mrTextField('mr-ins-payer', 'Payer', dr.payer, { placeholder: 'Search active payers' }, function (v) { dr.payer = v; refresh(); }));
-      box.appendChild(mrTextField('mr-ins-member', 'Member ID', dr.memberId, null, function (v) { dr.memberId = v; }));
-      box.appendChild(mrTextField('mr-ins-group', 'Group number', dr.group, null, function (v) { dr.group = v; }));
-      box.appendChild(mrTextField('mr-ins-date', 'Effective date', dr.effectiveDate, { type: 'date' }, function (v) { dr.effectiveDate = v; refresh(); }));
-      if (dlg.result) {
-        box.appendChild(el('div', 'mr-caps', 'Sample result'));
-        box.appendChild(mrKv(dlg.result.map(function (x) { return [x.label, x.value]; })));
+      var name = MR_CHECK_NAMES[dlg.kind];
+      var status = el('div', 'mr-check-status');
+      status.id = 'mr-check-status';
+      status.setAttribute('role', 'status');
+      status.setAttribute('tabindex', '-1');
+      status.setAttribute('data-phase', dlg.phase);
+      if (dlg.phase === 'confirm') {
+        // The latest run this patient has: this launch's or the history's.
+        var last = mrFormatDate(CHECKS[dlg.kind] && CHECKS[dlg.kind].lastRunAt);
+        status.appendChild(el('p', 'mr-check-question', last ? 'Run ' + name + ' again?' : 'Run ' + name + '?'));
+        if (last) status.appendChild(el('p', 'mr-check-last', 'Last run ' + last + '. Are you sure you want to run it again?'));
+      } else if (dlg.phase === 'running') {
+        var running = el('p', null, 'Running ' + name + '\u2026');
+        running.setAttribute('aria-busy', 'true');
+        status.appendChild(running);
+      } else {
+        status.appendChild(el('p', dlg.phase === 'failed' ? 'mr-check-failed' : null, dlg.text));
       }
-      var saveIns = mrButton('Save and check', 'btn-primary', function () {
-        var payload = { payer: dr.payer.trim(), memberId: dr.memberId.trim(), groupNumber: dr.group.trim(), effectiveDate: dr.effectiveDate };
-        mrAsk({
-          scope: 'dialog',
-          question: 'Replace the primary insurance with ' + payload.payer + ' from ' + mrFormatDate(payload.effectiveDate) + '?',
-          action: 'replaceInsurance',
-          payload: payload,
-          returnFocus: 'mr-dialog-run',
-          apply: function (rn, out) {
-            if (out.simulated) dlg.result = verify.checks.eligibility.result;
-          },
-        });
-      });
-      saveIns.id = 'mr-dialog-run';
-      saveIns.disabled = !ready() || mrBusy();
-      actions.appendChild(saveIns);
-      var cancel = mrButton('Cancel', null, mrCloseDialog);
-      cancel.id = 'mr-dialog-close';
-      cancel.disabled = mrBusy();
-      actions.appendChild(cancel);
+      box.appendChild(status);
+      if (dlg.phase === 'confirm' || dlg.phase === 'failed') {
+        var run = mrButton(dlg.phase === 'failed' ? 'Try again' : 'Run', 'btn-primary', function () { mrRunStepOneCheck(dlg); });
+        run.id = 'mr-check-run';
+        actions.appendChild(run);
+      }
+      var close = mrButton(dlg.phase === 'confirm' ? 'Cancel' : 'Close', null, mrCloseDialog);
+      close.id = 'mr-check-close';
+      close.disabled = dlg.phase === 'running';
+      actions.appendChild(close);
     }
     box.appendChild(actions);
 
@@ -12601,14 +20042,33 @@
     b.appendChild(el('p', 'mr-comms-sub', 'Email · SMS · portal'));
     b.appendChild(el('p', 'mr-muted', 'The same conversation as the Patient Communications inbox. A message sent here also counts as the step 7 status update.'));
     var ch = MR_CHANNELS.filter(function (x) { return x.id === c.channel; })[0] || MR_CHANNELS[0];
+    // V2's consent by channel and blockers (live only; the server's
+    // `channels`). Sample envelopes have none, so nothing blocks there.
+    var readiness = r.channels || null;
+    var blockerOf = function (id) { return readiness && readiness[id] ? readiness[id].blocker : null; };
+    if (readiness) {
+      var consent = el('div', 'mr-consent');
+      consent.id = 'mr-consent';
+      consent.appendChild(el('div', 'mr-caps', 'Consent by channel'));
+      consent.appendChild(mrKv(MR_CHANNELS.map(function (x) { return [x.label, (readiness[x.id] && readiness[x.id].consent) || '—']; })));
+      consent.appendChild(el('p', 'mr-footnote', readiness.note || ''));
+      b.appendChild(consent);
+    }
+    var channelOpts = MR_CHANNELS.map(function (x) { return { id: x.id, label: x.label + (blockerOf(x.id) ? ' (unavailable)' : '') }; });
 
-    b.appendChild(mrSelect('mr-channel', 'Channel', MR_CHANNELS, c.channel, function (v) {
+    b.appendChild(mrSelect('mr-channel', 'Channel', channelOpts, c.channel, function (v) {
       // Re-render so the Send button and the Email-only Subject follow.
       c.channel = v;
       mrRender();
       var again = $('mr-channel');
       if (again) again.focus();
     }));
+    var blocker = blockerOf(ch.id);
+    if (blocker) {
+      var bl = el('p', 'mr-muted', blocker);
+      bl.id = 'mr-comms-blocker';
+      b.appendChild(bl);
+    }
     b.appendChild(mrSelect('mr-template', 'Template', MR_TEMPLATES, c.template, function (v) {
       c.template = v;
       c.message = mrTemplateText(v, firstName, r.renewalDate);
@@ -12624,7 +20084,7 @@
       subj.placeholder = 'Subject';
       subj.setAttribute('aria-label', 'Subject');
       subj.value = c.subject;
-      subj.addEventListener('input', function () { c.subject = subj.value; });
+      subj.addEventListener('input', function () { c.subject = subj.value; refreshSend(); });
       b.appendChild(subj);
     }
     var msgWrap = el('label', 'mr-field');
@@ -12663,11 +20123,16 @@
       });
     });
     sendBtn.id = 'mr-send';
-    var canSend = !!r.case && c.message.trim().length > 0;
-    sendBtn.disabled = !canSend || mrBusy();
+    // V2's ready: a case, no blocker, a message, and a subject for an email
+    // (live; the platform also refuses an email without one).
+    function refreshSend() {
+      var needsSubject = !!readiness && ch.id === 'email' && !String(c.subject || '').trim();
+      sendBtn.disabled = !(r.case && String(c.message || '').trim().length > 0) || !!blocker || needsSubject || mrBusy();
+    }
+    refreshSend();
     ta.addEventListener('input', function () {
       c.message = ta.value;
-      sendBtn.disabled = !(r.case && ta.value.trim().length > 0) || mrBusy();
+      refreshSend();
     });
     var actionsRow = el('div', 'mr-actions');
     actionsRow.appendChild(sendBtn);
@@ -12722,7 +20187,7 @@
 
     var TABS = [
       { id: 'tab-precheckin', label: 'Pre Check-In' },
-      { id: 'tab-appointment', label: 'Appointment' },
+      { id: 'tab-appointment', label: 'Appointment (Next)' },
       // "Medicaid Renewal" (handoff 2026-10-21) replaces the one-word
       // "Medicaid". Fits on one line beside the other three at the 600px
       // panel; on a narrower panel the bar scrolls instead of wrapping.
@@ -13050,19 +20515,28 @@
         // ST-D1 §6: the manual-coverage-change signal is per-patient too, or B
         // would inherit A's "Insurance changed — run eligibility" recommendation.
         insuranceChangedManually = false;
-        // Step 24D1: claims are per-patient too — a DIFFERENT patient starts
-        // from the frozen seed (same-patient refreshes keep working-copy state,
-        // which D3's Re-check will mutate).
-        CLAIMS = claimsFromSeed();
-        // Step 25B: appointments are per-patient too — a DIFFERENT patient
-        // starts back on the nightly dataview (live-refresh state must not
-        // leak between patients; same-patient refreshes keep the live set).
-        APPOINTMENTS = appointmentsFromSeed();
-        appointmentsRefreshedFromAthena = false;
+        // M7 (C-12, D-170, D-174): claims are per-patient — a DIFFERENT
+        // patient starts from the frozen seed with a fresh read state (no
+        // reused read, the client's default window); a read still in flight
+        // for the previous patient is discarded on arrival. Stored claim
+        // checks are kept per patient (C-32 C4), so nothing is reset there.
+        CLAIMS_ATHENA = claimsFromSeed();
+        claimsState = claimsFreshState();
+        // Step 25B: appointments are per-patient too (same-patient refreshes
+        // keep the last read).
+        // CHANGE-INSURANCE-ORDER: a different patient reads fresh from the
+        // simulated athena store (D-96). A run still going for the previous
+        // patient keeps going; it lands in THAT patient's store (D-53).
+        readAppointmentsForPatient(context.patientId);
         // Step 26D: posted-state is per-patient too — a DIFFERENT patient
         // starts with no posted-stamp and no athena-side reflections (the
         // previous patient's posts must not resolve THIS patient's diffs).
         ATHENA_POSTED_OVERRIDES = {};
+        // 2026-11-14: which athena policy holds each rank after this
+        // session's posts (replace / create / inactivate) is per-patient too.
+        INS_POLICY_OVERRIDES = {};
+        INS_POLICIES_GONE = {};
+        INS_POLICIES_CREATED = [];
         lastPostState = null;
         // STEP 34: Member Eligibility selection + lookup result are per-patient
         // too — the dropdown derives from THIS patient's packages, so patient
@@ -13170,24 +20644,14 @@
       }
     }
 
-    // STEP 35: athena-side boot layout. athenaOne supports inbound messages
-    // from embedded apps; on an embedded open the app requests its landing
-    // layout — a 600px iFrame (appResize, matching the app's designed width)
-    // and main-window placement (appPopin). Sent ONLY when actually framed:
-    // a direct browser visit has no athenaOne parent to lay out, and the
-    // bridge already withholds outbound messages when no validated athenaOne
-    // target origin exists (framed-but-unverified posts nothing). One send
-    // per method per boot — well inside athena's 1-per-method-per-10s
-    // outbound throttle.
-    function requestAthenaBootLayout() {
-      if (window.self === window.top) return;
-      try {
-        window.AthenaMessaging.appResize(600);
-        window.AthenaMessaging.appPopin();
-      } catch (e) {
-        console.warn('[NextGen-embed] boot layout request failed: ' + (e && e.message ? e.message : e));
-      }
-    }
+    // STEP 35 boot layout REMOVED 2026-12-03. The app used to send
+    // appResize(600) then appPopin on every framed open. With athenaOne's
+    // sidecar (inserted) display setting in staging, appResize moved the app
+    // out of the inserted sidecar and back to the overlay (modal) position on
+    // every launch/relaunch (Craig, live test), and appPopin was dropped with
+    // it. The app no longer sends any window-layout message at boot: placement
+    // and width are athenaOne's to set, and the tabs are built fluid. Both
+    // methods stay on the bridge and the demo panel for manual use.
 
     if (urlPatientId) {
       window.currentPracticeId = urlPracticeId || null;
@@ -13202,7 +20666,6 @@
           source: urlSource,
         },
       });
-      requestAthenaBootLayout();
       return;
     }
 
@@ -13219,6 +20682,5 @@
       athenaOrigin: urlAthenaOrigin,
       demoContext: { patientId: 'P-100242', encounterId: 'E-558843' },
     });
-    requestAthenaBootLayout();
   });
 })();
