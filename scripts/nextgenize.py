@@ -101,6 +101,8 @@ s = sub(s, """        address: { line1: '4820 Bluebonnet Lane', line2: 'Apt 3B',
     },
   },
   // Case policies""", label='tertiary coverage')
+# Policy notes read as real notes, not "Test note:" (prototype-only label).
+s = s.replace("policyNote: 'Test note: ", "policyNote: '")
 write('server.js', s)
 
 # ---------------------------------------------------------------- app.js
@@ -215,6 +217,24 @@ a = sub(a, "[['frhc', 'FrontRunner'], ['existing', 'athena']]", "[['frhc', 'Fron
 a = sub(a, "return new URLSearchParams(window.location.search).get('c31Posting') === 'on';",
         "return new URLSearchParams(window.location.search).get('c31Posting') !== 'off'; /* NextGen prototype: simulated posting on */",
         label='m2 posting')
+
+# Inactivate a coverage is v2 (SC-WRT-16): no "Inactivate policy" link. A
+# draft policy keeps "Discard new policy" (that's not an inactivation).
+a = sub(a, "      bar.appendChild(topRow);\n",
+        "      bar.appendChild(topRow);\n      if (!isDraft) bar.hidden = true; // NextGen: inactivate is v2 (SC-WRT-16)\n",
+        label='inactivate link')
+
+# Prototype-only labels: no "NextGen = simulated/mock values" source notes
+# (live and unavailable notes stay), and no "Prototype state" picker.
+a = sub(a, "        srcText = 'athena = simulated values (live lane not configured)';\n      }\n      var srcNote = el('div', 'cmp-existing-source', srcText);\n",
+        "        srcText = ''; // NextGen: no prototype-only source note\n      }\n      var srcNote = el('div', 'cmp-existing-source', srcText);\n      if (!srcText) srcNote.hidden = true;\n",
+        label='source note compare')
+a = sub(a, "      if (model.c31) text = 'athena = mock values (prototype scenario)';\n      else if (currentAthenaDemographicsMeta.source === 'orion') text = 'athena = live values (via Orion)';\n      else text = 'athena = simulated values (live lane not configured)';\n      var n = el('div', 'cmp-existing-source', text);\n",
+        "      if (model.c31) text = ''; // NextGen: no prototype-only source note\n      else if (currentAthenaDemographicsMeta.source === 'orion') text = 'athena = live values (via Orion)';\n      else text = '';\n      var n = el('div', 'cmp-existing-source', text);\n      if (!text) n.hidden = true;\n",
+        label='source note m2')
+a = sub(a, "      if (!catalog.length || isAthenaSourceContext(currentAthenaContext)) return null;\n",
+        "      return null; // NextGen: prototype-only state picker removed\n",
+        label='prototype state picker')
 
 # Layout (13.1, SC-NFR-02): one responsive column, not a fixed 600 px frame.
 a = a.replace("maxWidth: '600px'", "maxWidth: 'min(760px, 100%)'")

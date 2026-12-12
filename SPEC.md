@@ -1,6 +1,6 @@
 # NextGen Sidecar prototype: UX spec
 
-**Updated 2026-12-10.** Working prototype with synthetic data. Owner: Craig.
+**Updated 2026-12-12.** Working prototype with synthetic data. Owner: Craig.
 **Repo:** `crogersfrhc/NextGenSidecar`. It is the athena prototype (`crogersfrhc/app`, `athena-embed/`) with NextGen changes applied by `scripts/nextgenize.py`.
 
 ## 1. What this is
@@ -91,6 +91,8 @@ On staging the real NextGen Sidecar is a launch probe plus a switched-off read l
 | "Change insurance order" | **Replace** with "Change coverage order" | Sets each coverage to Primary, Secondary or Tertiary for the patient. Each position can be used once. No appointments are touched, unlike athena (D-36). |
 | Simulated posting | **On** by default | Turn it off with `?c31Posting=off`. |
 | Policyholder SSN | Already absent | Matches SC-WRT-18. |
+| "Inactivate policy…" link | **Remove** | Inactivating a coverage is v2 (SC-WRT-16). "Discard new policy" stays for an unposted draft. |
+| Prototype-only labels | **Remove** | No "NextGen = simulated values" or "mock values" notes, no "Prototype state" picker, no "Sample" tags or banners, no "Test note:" prefix. The data is still synthetic; the demo panel says so. |
 
 ### Layout
 
@@ -183,7 +185,6 @@ All data is synthetic.
 - **Required-field and duplicate outcomes:** shown only as demo states, not from real Post Data behaviour.
 - **Launch flow:** the SMART routes are still athena's. Nothing models the NextGen Enterprise launch.
 - **Code names:** about 400 `athena*` names remain in code and comments. Only on-screen text was changed.
-- **Post Data "Prototype state" picker:** athena's dev control, kept as is.
 
 ## 9. Open questions that change the screens
 

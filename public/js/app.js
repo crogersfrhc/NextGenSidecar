@@ -1714,9 +1714,10 @@
       } else if (srcMeta.source === 'unavailable') {
         srcText = 'NextGen values unavailable — ' + (srcMeta.error && srcMeta.error.message ? srcMeta.error.message : 'live NextGen read failed');
       } else {
-        srcText = 'NextGen = simulated values (live lane not configured)';
+        srcText = ''; // NextGen: no prototype-only source note
       }
       var srcNote = el('div', 'cmp-existing-source', srcText);
+      if (!srcText) srcNote.hidden = true;
       css(srcNote, {
         fontSize: '12px', fontStyle: 'italic',
         color: srcMeta.source === 'unavailable' ? THEME.amber : THEME.slate500,
@@ -4090,10 +4091,11 @@
     function sourceNote(model) {
       var text;
       var warn = false;
-      if (model.c31) text = 'NextGen = mock values (prototype scenario)';
+      if (model.c31) text = ''; // NextGen: no prototype-only source note
       else if (currentAthenaDemographicsMeta.source === 'orion') text = 'NextGen = live values (via Orion)';
-      else text = 'NextGen = simulated values (live lane not configured)';
+      else text = '';
       var n = el('div', 'cmp-existing-source', text);
+      if (!text) n.hidden = true;
       css(n, { fontSize: '12px', fontStyle: 'italic', color: warn ? THEME.amber : THEME.slate500, margin: '-4px 0 10px' });
       return n;
     }
@@ -4797,7 +4799,7 @@
     // drop the SMART session).
     function m2PrototypeBar() {
       var catalog = currentC31Catalog || [];
-      if (!catalog.length || isAthenaSourceContext(currentAthenaContext)) return null;
+      return null; // NextGen: prototype-only state picker removed
       var bar = el('div', 'demo-prototype-bar');
       css(bar, {
         display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px', padding: '8px 10px',
@@ -7694,6 +7696,7 @@
       });
       topRow.appendChild(removeBtn);
       bar.appendChild(topRow);
+      if (!isDraft) bar.hidden = true; // NextGen: inactivate is v2 (SC-WRT-16)
       removeBtn.addEventListener('click', function () {
         topRow.style.display = 'none';
         var c = confirmBox(

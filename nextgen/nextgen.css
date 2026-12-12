@@ -40,3 +40,5 @@
 .ng-order-meta { font-size: 12px; }
 .ng-order-select { min-width: 130px; border-color: #cbd5e1; color: #0f172a; }
 .ng-order-msg { min-height: 1.2em; margin-top: 10px; font-size: 13px; }
+/* Prototype-only "Sample" labels are hidden; the data is still synthetic. */
+.mr-sample-banner, .check-sample, .elig-dos-note, .visit-verifications-waiting { display: none !important; }

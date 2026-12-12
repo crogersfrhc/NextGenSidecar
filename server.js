@@ -704,7 +704,7 @@ const MOCK_PATIENT = {
       insuranceId: 'INS-5001',
       packageId: 'PKG-2201',
       // athena's current policy note (C-06) — read-only in the sidecar.
-      policyNote: 'Test note: card front and back on file. Verified by phone 2026-10-02.',
+      policyNote: 'card front and back on file. Verified by phone 2026-10-02.',
       // athena's own last eligibility check for this policy (2026-12-04,
       // item 11 — SIMULATED stand-in; live reads last_verified_date).
       athenaLastChecked: '2026-09-02',
@@ -793,7 +793,7 @@ const MOCK_PATIENT = {
       memberId: null,
       effectiveDate: '2026-04-11',
       terminationDate: null,
-      policyNote: 'Test note: accident date 2026-04-10; adjuster contact on file.',
+      policyNote: 'accident date 2026-04-10; adjuster contact on file.',
     },
     {
       insuranceId: 'INS-1004',
